@@ -60,4 +60,8 @@
 - [ ] Ночной расход в S3 (`powercfg /batteryreport`).
 - [ ] ThrottleStop 15/25 Вт: держатся ли лимиты, Cinebench R23, температура.
 - [ ] Cinebench R23 до и после (исходный балл ещё не снят).
-- [ ] Память 4800 MT/s (высокий риск, см. [шаг 7](07-memory-experiment.md)).
+- [ ] Память 4267, затем 4800 MT/s (высокий риск, см. [шаг 7](07-memory-experiment.md)). Файлы готовы: [`bios/experiments/`](../bios/experiments/).
+- [ ] Запрет лишних источников пробуждения ([шаг 9](09-windows-roadmap.md)).
+- [ ] EPP отдельно для батареи и сети.
+- [ ] Keyboard Backlight Mode → Always on mode.
+- [ ] Утилита EC для Windows (чтение температур и оборотов).

@@ -1,0 +1,14 @@
+// Script File Name : mem_4267.txt
+// First Point Frequency 4000 -> 4267 (intermediate step)
+// Only for CHUWI MiniBook X N150, BIOS DNN20A V2.51. Import: SCEWIN_64.exe /i /s mem_4267.txt
+// AMISCE Utility. Ver 5.05.01.0002
+// Copyright (c) 2021 AMI. All rights reserved.
+HIICrc32= 77BBF3FA
+
+Setup Question	= First Point Frequency
+Help String	= Specify the frequency for the given point.  0 - MRC auto, Else a specific frequency as an integer: 1333
+Token	=550	// Do NOT change this line
+Offset	=1F2
+Width	=02
+BIOS Default	=<4000> 
+Value	=<4267>

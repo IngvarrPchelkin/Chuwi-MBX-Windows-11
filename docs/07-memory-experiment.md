@@ -31,36 +31,67 @@
 
 ## Как это сделать (когда решитесь)
 
-Меняем одну настройку: **First Point Frequency** с 4000 на 4800. SA GV оставляем Fixed to 1st Point.
+Меняем одну настройку — **First Point Frequency** (Token `550`). SA GV остаётся Fixed to 1st Point, Gear остаётся 2. Готовые файлы лежат в [`bios/experiments/`](../bios/experiments/):
+- `mem_4267.txt` — осторожный промежуточный шаг;
+- `mem_4800.txt` — целевое значение;
+- `mem_4000_restore.txt` — возврат к заводскому.
 
-Если пункт виден в меню (Chipset → System Agent (SA) Configuration → Memory Configuration), меняйте через меню. Если нет — через SCEWIN:
+Если пункт First Point Frequency виден в меню BIOS (Chipset → System Agent (SA) Configuration → Memory Configuration), можно поменять его там, без файлов.
 
-1. Свежая выгрузка и копия:
+### Подготовка
+
+1. Скопируйте три файла в `C:\SCEWIN` (рядом с `SCEWIN_64.exe`).
+2. Проверьте, что файлы не повреждены. Суммы должны совпасть с [таблицей](../bios/experiments/README.md):
    ```powershell
    cd C:\SCEWIN
-   .\SCEWIN_64.exe /o /s nvram.txt
-   Copy-Item nvram.txt nvram_before_mem.txt
+   Get-FileHash .\mem_*.txt -Algorithm SHA256 | Format-Table Hash, Path -AutoSize
    ```
-2. Создайте файл `mem4800.txt` с двумя первыми строками заголовка из `nvram.txt` (строка `HIICrc32= ...` обязательна) и одним блоком:
-   ```
-   HIICrc32= 77BBF3FA
-
-   Setup Question	= First Point Frequency
-   Help String	= ...
-   Token	=550	// Do NOT change this line
-   Offset	=...
-   Width	=...
-   BIOS Default	=<4000>
-   Value	=<4800>
-   ```
-   Строки `Help String`, `Offset`, `Width` скопируйте из своего `nvram.txt` без изменений. `HIICrc32` тоже берите свой.
-3. Импорт:
+3. Сделайте свежую выгрузку и убедитесь, что контрольная сумма формы та же, что в файлах:
    ```powershell
-   .\SCEWIN_64.exe /i /s mem4800.txt
+   .\SCEWIN_64.exe /o /s before_mem.txt
+   Select-String -Path .\before_mem.txt -Pattern 'HIICrc32'
+   Select-String -Path .\before_mem.txt -Pattern 'First Point Frequency' -Context 0,5
    ```
-4. Перезагрузка. Первый запуск может идти дольше обычного: идёт тренировка памяти.
-5. Проверка: HWiNFO → Память (должно быть около 2400 МГц), `winsat mem`, затем проверка стабильности — [TestMem5](https://testmem.tz.ru/) или OCCT на 30+ минут, без ошибок.
+   Должно быть `HIICrc32= 77BBF3FA` и `Value =<4000>`. Если `HIICrc32` другой, у вас другая версия BIOS. **Не импортируйте** эти файлы.
+4. Сохраните `before_mem.txt` на флешку.
 
-Если ошибки есть, но система запускается — верните 4000 тем же способом. Можно попробовать промежуточное значение, например 4267.
+### Импорт
+
+Лучше начать с 4267: если он не загрузится, 4800 не загрузится тем более.
+```powershell
+cd C:\SCEWIN
+.\SCEWIN_64.exe /i /s mem_4267.txt
+```
+Проверка, что значение записалось (перед перезагрузкой):
+```powershell
+.\SCEWIN_64.exe /o /s check.txt
+Select-String -Path .\check.txt -Pattern 'First Point Frequency' -Context 0,5
+```
+Должно быть `Value =<4267>`. Затем **перезагрузка** (не выключение). Первый запуск может идти дольше обычного: идёт тренировка памяти. Не трогайте ноутбук пару минут.
+
+### Если SCEWIN отказывается принимать файл из одной настройки
+
+Тогда правим строку в полной свежей выгрузке:
+```powershell
+cd C:\SCEWIN
+.\SCEWIN_64.exe /o /s current.txt
+$t = [IO.File]::ReadAllText("C:\SCEWIN\current.txt")
+$re = [regex]'(Token\t=550\t[^\r\n]*\r\n(?:[^\r\n]*\r\n)*?Value\t=)<\d+>'
+$t2 = $re.Replace($t, '${1}<4267>', 1)
+if ($t2 -eq $t) { 'Ничего не изменилось, остановитесь' } else { [IO.File]::WriteAllText("C:\SCEWIN\current_4267.txt", $t2, [Text.Encoding]::ASCII); 'Готово' }
+Compare-Object (Get-Content .\current.txt) (Get-Content .\current_4267.txt)
+```
+`Compare-Object` должен показать ровно две строки: `Value =<4000>` и `Value =<4267>`. Только тогда:
+```powershell
+.\SCEWIN_64.exe /i /s current_4267.txt
+```
+
+### Проверка после загрузки
+
+1. HWiNFO → Память: частота около 2133 МГц для 4267 или 2400 МГц для 4800.
+2. `winsat mem` — сравнить с исходными 27 075 МБ/с.
+3. Стабильность: [TestMem5](https://testmem.tz.ru/) или OCCT (тест памяти), минимум 30 минут без ошибок. Ошибка памяти — это повреждение данных, а не просто неудобство, так что этот шаг обязателен.
+4. Если всё чисто — повторить с `mem_4800.txt`.
+5. Если есть ошибки или вылеты — `mem_4000_restore.txt` и перезагрузка.
 
 Результаты, удачные и неудачные, пожалуйста, присылайте в Issue с указанием версии BIOS.
