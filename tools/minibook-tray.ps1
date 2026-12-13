@@ -39,7 +39,7 @@ if ($Install) {
     return
 }
 
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
 Add-Type -TypeDefinition @'
 using System;
 using System.IO;
@@ -330,9 +330,9 @@ $presets = @(
 function Get-Scheme {
     [regex]::Match((powercfg /getactivescheme | Out-String), '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}').Value
 }
-# предел частоты активной схемы: для сети или для батареи
-function Get-MaxState {
-    $hex = [regex]::Matches((powercfg /qh (Get-Scheme) SUB_PROCESSOR PROCTHROTTLEMAX | Out-String), '0x[0-9a-fA-F]{8}')
+# значение настройки процессора в активной схеме: для сети или для батареи
+function Get-Setting([string]$name) {
+    $hex = [regex]::Matches((powercfg /qh (Get-Scheme) SUB_PROCESSOR $name | Out-String), '0x[0-9a-fA-F]{8}')
     if ($hex.Count -lt 2) { return -1 }
     $k = if ($engine.Plugged) { $hex.Count - 2 } else { $hex.Count - 1 }
     [Convert]::ToInt32($hex[$k].Value, 16)
@@ -347,17 +347,33 @@ function Set-Preset($p) {
     }
     powercfg /setactive $scheme
     [void][MbEngine]::SetOverlay($p.Overlay)
-    $now = Get-MaxState
-    $note = "$($p.Name): максимум процессора $now %."
+    $now = Get-Setting 'PROCTHROTTLEMAX'
+    $mhz = Get-Setting 'PROCFREQMAX'
+    $limitText = if ($mhz -gt 0) { "потолок $mhz МГц" } else { 'без потолка частоты' }
+    $note = "$($p.Name): максимум процессора $now %, $limitText."
     if (Get-Process ThrottleStop -ErrorAction SilentlyContinue) {
         $note += ' Запущен ThrottleStop: галочка Speed Shift в окне TPL перекрывает режим, снимите её.'
     }
-    $icon.ShowBalloonTip(7000, 'MiniBook', $note, $(if ($now -eq $p.Max) { 'Info' } else { 'Warning' }))
+    $icon.ShowBalloonTip(7000, 'MiniBook', $note, $(if ($now -eq $p.Max -and $mhz -eq $p.MHz) { 'Info' } else { 'Warning' }))
 }
 $modeMenu = Add-Item $menu.Items 'Режим работы' $null $null
 $modes = @()
 foreach ($p in $presets) {
     $modes += Add-Item $modeMenu.DropDownItems $p.Name $p { param($sender, $e) Set-Preset $sender.Tag }
+}
+function Set-Custom([int]$mhz) {
+    Set-Preset @{ Name = 'Пользовательский'; Max = 100; Min = 5; MHz = $mhz; Boost = 2; Epp = 50; Overlay = '00000000-0000-0000-0000-000000000000' }
+}
+$customMenu = Add-Item $modeMenu.DropDownItems 'Пользовательский (потолок частоты)' $null $null
+$customs = @()
+foreach ($v in 1200, 1600, 2000, 2400, 2800) {
+    $customs += Add-Item $customMenu.DropDownItems ('{0:N1} ГГц' -f ($v / 1000)) $v { param($sender, $e) Set-Custom ([int]$sender.Tag) }
+}
+$customOther = Add-Item $customMenu.DropDownItems 'Другое значение...' $null {
+    $text = [Microsoft.VisualBasic.Interaction]::InputBox('Потолок частоты в МГц, от 800 до 3600:', 'MiniBook', '1800')
+    $value = 0
+    if ([int]::TryParse($text, [ref]$value) -and $value -ge 800 -and $value -le 3600) { Set-Custom $value }
+    elseif ($text) { [void][Windows.Forms.MessageBox]::Show('Нужно число от 800 до 3600.', 'MiniBook') }
 }
 [void]$menu.Items.Add('-')
 
@@ -382,10 +398,15 @@ $menu.add_Opening({
     $once.Checked = $engine.FullOnce
     try {
         $overlay = [MbEngine]::GetOverlay()
-        $max = Get-MaxState
+        $max = Get-Setting 'PROCTHROTTLEMAX'
+        $mhz = Get-Setting 'PROCFREQMAX'
         foreach ($i in $modes) {
-            $i.Checked = (($max -ge 100) -eq ($i.Tag.Max -ge 100)) -and ($max -lt 100 -or $overlay -eq $i.Tag.Overlay)
+            $i.Checked = if ($i.Tag.Max -lt 100) { $max -lt 100 } else { $max -ge 100 -and $mhz -eq 0 -and $overlay -eq $i.Tag.Overlay }
         }
+        $custom = $max -ge 100 -and $mhz -gt 0
+        $customMenu.Checked = $custom
+        $customMenu.Text = if ($custom) { "Пользовательский (потолок $mhz МГц)" } else { 'Пользовательский (потолок частоты)' }
+        foreach ($i in $customs) { $i.Checked = $custom -and $mhz -eq [int]$i.Tag }
     } catch { }
 })
 
@@ -516,6 +537,33 @@ function New-Canvas([int]$n) {
     $g.PixelOffsetMode = 'HighQuality'
     $bmp, $g
 }
+# цифры и знак % поменьше, вписанные в значок
+function Add-Percent($g, [int]$value, [int]$n, $color) {
+    $family = New-Object Drawing.FontFamily 'Segoe UI'
+    $format = [Drawing.StringFormat]::GenericTypographic
+    $bold = [int][Drawing.FontStyle]::Bold
+    $path = New-Object Drawing.Drawing2D.GraphicsPath
+    $path.AddString([string]$value, $family, $bold, 100, (New-Object Drawing.PointF 0, 0), $format)
+    $digits = $path.GetBounds()
+    $sign = New-Object Drawing.Drawing2D.GraphicsPath
+    $sign.AddString('%', $family, $bold, 68, (New-Object Drawing.PointF 0, 0), $format)
+    $box = $sign.GetBounds()
+    $shift = New-Object Drawing.Drawing2D.Matrix
+    $shift.Translate(($digits.Right + 5 - $box.Left), ($digits.Bottom - $box.Bottom))
+    $sign.Transform($shift)
+    $path.AddPath($sign, $false)
+    $all = $path.GetBounds()
+    $sy = ($n * 0.62) / $all.Height
+    $sx = [Math]::Min($sy, $n / $all.Width)
+    $m = New-Object Drawing.Drawing2D.Matrix
+    $m.Translate($n / 2, $n / 2)
+    $m.Scale($sx, $sy)
+    $m.Translate(-($all.X + $all.Width / 2), -($all.Y + $all.Height / 2))
+    $path.Transform($m)
+    $brush = New-Object Drawing.SolidBrush $color
+    $g.FillPath($brush, $path)
+    $brush.Dispose(); $path.Dispose(); $sign.Dispose(); $family.Dispose(); $shift.Dispose(); $m.Dispose()
+}
 function Set-Icon($target, [string]$name, $bmp, $g) {
     $new = $bmp.GetHicon()
     $target.Icon = [Drawing.Icon]::FromHandle($new)
@@ -547,58 +595,63 @@ function Update-Icon {
         elseif ($engine.Real -le 20) { [Drawing.Color]::FromArgb(232, 80, 70) }
         else { $ink }
 
+    # всё в целых пикселях, чтобы края были чёткими
     $n = [Windows.Forms.SystemInformation]::SmallIconSize.Width
-    $line = [float]($n / 16)
+    $line = [int][Math]::Max(2, [Math]::Round($n * 0.09))
+    $bh = [int][Math]::Round($n * 0.66)
+    if (($n - $bh) % 2) { $bh++ }
+    $nub = [int][Math]::Max(2, [Math]::Floor($n / 12))
+    $bw = $n - $nub
+    $y = [int](($n - $bh) / 2)
+    $r = [int][Math]::Round($n * 0.17)
+
     $bmp, $g = New-Canvas $n
-    $nub = [float]($n * 0.08)
-    $w = [float]($n - $nub)
-    $h = [float]($n * 0.60)
-    $y = [float]($n * 0.26)
-
-    # корпус и носик
-    $pen = New-Object Drawing.Pen $ink, $line
-    $outer = New-RoundRect ($line / 2) $y ($w - $line) $h ($n * 0.17)
-    $g.DrawPath($pen, $outer)
     $brush = New-Object Drawing.SolidBrush $ink
-    $cap = New-RoundRect ($w - $line / 4) ($y + $h * 0.31) $nub ($h * 0.38) ($nub / 2)
-    $g.FillPath($brush, $cap)
 
-    # заливка по уровню с зазором от рамки
-    $ix = [float](1.5 * $line + 0.5)
-    $iy = [float]($y + 1.5 * $line)
-    $iw = [float]($w - $line - 2 * ($ix - $line / 2))
-    $ih = [float]($h - 3 * $line)
-    $fw = [float][Math]::Max(0, $iw * $engine.Real / 100)
-    $clip = New-RoundRect $ix $iy $iw $ih ($n * 0.07)
-    $g.SetClip($clip)
+    # толстая рамка: заливаем корпус и вырезаем середину
+    $outer = New-RoundRect 0 $y $bw $bh $r
+    $g.FillPath($brush, $outer)
+    $hole = New-RoundRect $line ($y + $line) ($bw - 2 * $line) ($bh - 2 * $line) ([Math]::Max(1, $r - $line))
+    $g.CompositingMode = 'SourceCopy'
+    $g.FillPath([Drawing.Brushes]::Transparent, $hole)
+    $g.CompositingMode = 'SourceOver'
+    $g.FillRectangle($brush, $bw, [int]($y + [Math]::Round($bh * 0.3)), $nub, [int]($bh - 2 * [Math]::Round($bh * 0.3)))
+
+    # заливка по уровню, зазор от рамки 1 пиксель
+    $ix = $line + 1
+    $iw = $bw - 2 * $ix
+    $ih = $bh - 2 * $ix
+    $fw = [int][Math]::Round($iw * [Math]::Max(0, $engine.Real) / 100)
     $fillBrush = New-Object Drawing.SolidBrush $color
-    $g.FillRectangle($fillBrush, $ix, $iy, $fw, $ih)
-    $g.ResetClip()
+    if ($fw -gt 0) { $g.FillRectangle($fillBrush, $ix, ($y + $ix), $fw, $ih) }
 
-    # молния при заряде, «?» если EC сообщает ноль при ошибке чтения
-    if ($engine.Plugged -and -not $engine.Holding -and -not $engine.Error) {
+    if ($engine.Error) {
+        Add-Digits $g '!' ($bw / 2) ($n / 2) $iw $ih $ink $null 0
+    } elseif ($engine.Plugged -and -not $engine.Holding) {
+        # молния ровно по центру корпуса, чуть выше и ниже него
+        $zh = [float]($bh + 2)
+        $zw = [float]($zh * 0.62)
+        $left = [float]($bw / 2 - $zw / 2)
+        $top = [float]($n / 2 - $zh / 2)
         $bolt = New-Object 'Drawing.PointF[]' 6
         $i = 0
-        foreach ($p in @(@(0.60, 0.02), @(0.36, 0.40), @(0.50, 0.40), @(0.43, 0.70), @(0.69, 0.30), @(0.54, 0.30))) {
-            $bolt[$i] = New-Object Drawing.PointF ([float]($p[0] * $n)), ([float]($p[1] * $n))
+        foreach ($p in @(@(0.66, 0.0), @(0.0, 0.58), @(0.43, 0.58), @(0.34, 1.0), @(1.0, 0.42), @(0.57, 0.42))) {
+            $bolt[$i] = New-Object Drawing.PointF ([float]($left + $p[0] * $zw)), ([float]($top + $p[1] * $zh))
             $i++
         }
-        # прозрачный контур вокруг молнии, как у системного значка
         $g.CompositingMode = 'SourceCopy'
-        $cut = New-Object Drawing.Pen ([Drawing.Color]::Transparent), ([float](2.2 * $line))
-        $g.DrawPolygon($cut, $bolt)
+        $gapPen = New-Object Drawing.Pen ([Drawing.Color]::Transparent), ([float](1.5 * $line))
+        $g.DrawPolygon($gapPen, $bolt)
         $g.CompositingMode = 'SourceOver'
         $g.FillPolygon($brush, $bolt)
-        $cut.Dispose()
-    } elseif ($engine.Error) {
-        Add-Digits $g '!' ($w / 2) ($n / 2 + $y / 4) ($iw) ($ih * 0.9) $ink $null 0
+        $gapPen.Dispose()
     }
-    $pen.Dispose(); $outer.Dispose(); $cap.Dispose(); $clip.Dispose(); $brush.Dispose(); $fillBrush.Dispose()
+    $outer.Dispose(); $hole.Dispose(); $brush.Dispose(); $fillBrush.Dispose()
     Set-Icon $icon 'battery' $bmp $g
 
     if ($script:percent) {
         $bmp, $g = New-Canvas $n
-        Add-Digits $g ([string][Math]::Max(0, $engine.Real)) ($n / 2) ($n / 2) $n ($n * 0.62) $ink $null 0
+        Add-Percent $g ([Math]::Max(0, $engine.Real)) $n $ink
         Set-Icon $number 'number' $bmp $g
     }
     $number.Visible = $script:percent
