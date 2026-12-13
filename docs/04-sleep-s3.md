@@ -70,6 +70,8 @@ powercfg /setdcvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 1
 powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 1
 powercfg /setactive SCHEME_CURRENT
 ```
+Если `/q` ничего не показывает, настройка скрыта: используйте `powercfg /qh`. На нашем ноутбуке в схеме «Максимальная производительность» стояло «Действие не требуется», поэтому крышка не усыпляла.
+
 Настройки сна привязаны к схеме электропитания: после смены схемы проверьте их снова.
 
 ## Шаг 3. Гибернация после сна

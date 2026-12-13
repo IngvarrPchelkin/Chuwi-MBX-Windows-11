@@ -52,7 +52,10 @@
    Select-String -Path .\before_mem.txt -Pattern 'HIICrc32'
    Select-String -Path .\before_mem.txt -Pattern 'First Point Frequency' -Context 0,5
    ```
-   Должно быть `HIICrc32= 77BBF3FA` и `Value =<4000>`. Если `HIICrc32` другой, у вас другая версия BIOS. **Не импортируйте** эти файлы.
+   Должно быть `HIICrc32= 77BBF3FA` и `Value =<4000>`. Если `HIICrc32` другой, **не импортируйте** эти файлы.
+   Причина не обязательно в версии BIOS: на нашем ноутбуке после удаления загрузочной записи Limine из списка
+   загрузки пропали пункты `Boot Option`, и сумма стала `F1EC37DE`. В этом случае годится только способ
+   с правкой свежей выгрузки (ниже).
 4. Сохраните `before_mem.txt` на флешку.
 
 ### Импорт

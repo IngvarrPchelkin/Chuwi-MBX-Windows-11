@@ -70,6 +70,10 @@ public class MbEngine {
         return PowerGetEffectiveOverlayScheme(out g) == 0 ? g.ToString() : "";
     }
 
+    [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
+    // на время теста автономности не даём ноутбуку уснуть и погасить экран
+    public static void KeepAwake(bool on) { SetThreadExecutionState(on ? 0x80000003u : 0x80000000u); }
+
     IntPtr h;
     Mutex mutex = new Mutex(false, @"Global\Access_ISABUS.HTP.Method");
 
@@ -423,18 +427,34 @@ function Get-BatteryReport {
     if ($script:test) {
         $min = ((Get-Date) - $script:test.Start).TotalMinutes
         $lines += 'ИДЁТ ТЕСТ: {0:N0} мин, {1} % -> {2} %' -f $min, $script:test.From, $engine.Real
-    } elseif (Test-Path $history) {
+        $used = $script:test.From - $engine.Real
+        if ($used -lt 10) { $lines += "Чтобы тест засчитался, нужно ещё $(10 - $used) %." }
+        else { $lines += 'Тест уже засчитается. Чем дольше, тем точнее.' }
+    } else {
+        $lines += @(
+            'Как проводить тест:',
+            '1. Зарядите повыше (удобно: «Зарядить до 100 % один раз»).',
+            '2. Отключите кабель и нажмите кнопку внизу.',
+            '3. Работайте как обычно. Крышку не закрывайте.',
+            '4. Остановите после расхода 40-60 % (минимум 10 %).',
+            '   При 10 % или подключении кабеля тест остановится сам.',
+            'Для сравнения тестов держите одинаковыми яркость,',
+            'режим работы и занятие (например, видео).',
+            '')
+    }
+    if (-not $script:test -and (Test-Path $history)) {
         $lines += 'Прошлые тесты (расчётное время от 100 %):'
         foreach ($r in @(Import-Csv $history -Encoding UTF8 | Select-Object -Last 6)) {
             $lines += '  {0}: {1}->{2} %, {3} мин, всего около {4} мин' -f $r.Date, $r.From, $r.To, $r.Minutes, $r.Full
         }
-    } else { $lines += 'Тестов ещё не было.' }
+    } elseif (-not $script:test) { $lines += 'Тестов ещё не было.' }
     $lines -join "`r`n"
 }
 function Stop-RuntimeTest([string]$why) {
     if (-not $script:test) { return }
     $t = $script:test
     $script:test = $null
+    [MbEngine]::KeepAwake($false)
     $minutes = ($t.Last - $t.Start).TotalMinutes
     $used = $t.From - $t.To
     if ($used -ge 10) {
@@ -462,7 +482,7 @@ function Show-Battery {
     $f.Font = New-Object Drawing.Font 'Segoe UI', 10
     $f.AutoScaleMode = 'None'
     $scale = [Windows.Forms.SystemInformation]::SmallIconSize.Width / 16
-    $f.ClientSize = New-Object Drawing.Size ([int](440 * $scale)), ([int](380 * $scale))
+    $f.ClientSize = New-Object Drawing.Size ([int](440 * $scale)), ([int](520 * $scale))
     $f.StartPosition = 'CenterScreen'
     $label = New-Object Windows.Forms.Label
     $label.Dock = 'Fill'
@@ -475,6 +495,7 @@ function Show-Battery {
         elseif ($engine.Plugged) { [void][Windows.Forms.MessageBox]::Show('Сначала отключите зарядку.', 'MiniBook') }
         else {
             $script:test = @{ Start = Get-Date; Last = Get-Date; From = $engine.Real; To = $engine.Real }
+            [MbEngine]::KeepAwake($true)
         }
     })
     $f.Controls.Add($label)
