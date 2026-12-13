@@ -272,6 +272,7 @@ if (-not $single.WaitOne(0)) {
 }
 
 $script:percent = $false
+$script:sign = $true
 $cfg = Join-Path $env:LOCALAPPDATA 'minibook-limit.json'
 $engine = New-Object MbEngine
 $engine.LogFile = Join-Path $env:LOCALAPPDATA 'minibook-limit.log'
@@ -288,8 +289,9 @@ if (Test-Path $cfg) {
     try {
         $json = Get-Content $cfg -Raw | ConvertFrom-Json
         $script:percent = [bool]$json.Percent
+        if ($null -ne $json.Sign) { $script:sign = [bool]$json.Sign }
         $saved = [int]$json.Limit
-        if ($saved -eq 0 -or ($saved -ge 50 -and $saved -le 95)) { $engine.Limit = $saved }
+        if ($saved -eq 0 -or ($saved -ge 30 -and $saved -le 99)) { $engine.Limit = $saved }
     } catch { }
 }
 
@@ -300,7 +302,7 @@ $history = Join-Path $env:LOCALAPPDATA 'minibook-runtime.csv'
 $script:test = $null
 $script:window = $null
 
-function Save-Settings { @{ Limit = $engine.Limit; Percent = $script:percent } | ConvertTo-Json | Set-Content $cfg }
+function Save-Settings { @{ Limit = $engine.Limit; Percent = $script:percent; Sign = $script:sign } | ConvertTo-Json | Set-Content $cfg }
 function Set-Limit([int]$value) {
     $engine.FullOnce = $false
     $engine.Limit = $value
@@ -318,6 +320,13 @@ $limits = @()
 foreach ($v in 60, 70, 80, 90, 0) {
     $text = if ($v) { "Лимит $v %" } else { 'Без лимита (всегда до 100 %)' }
     $limits += Add-Item $menu.Items $text $v { param($sender, $e) Set-Limit ([int]$sender.Tag) }
+}
+$ownLimit = Add-Item $menu.Items 'Свой лимит...' $null {
+    $now = if ($engine.Limit) { [string]$engine.Limit } else { '80' }
+    $text = [Microsoft.VisualBasic.Interaction]::InputBox('Лимит заряда в процентах, от 30 до 99:', 'MiniBook', $now)
+    $value = 0
+    if ([int]::TryParse($text, [ref]$value) -and $value -ge 30 -and $value -le 99) { Set-Limit $value }
+    elseif ($text) { [void][Windows.Forms.MessageBox]::Show('Нужно число от 30 до 99.', 'MiniBook') }
 }
 $once = Add-Item $menu.Items 'Зарядить до 100 % один раз' $null { $engine.FullOnce = -not $engine.FullOnce }
 [void]$menu.Items.Add('-')
@@ -384,6 +393,12 @@ $percentItem = Add-Item $menu.Items 'Проценты отдельным зна�
     Update-Icon
     if ($script:percent) { $icon.ShowBalloonTip(8000, 'MiniBook', 'Если цифр не видно, они под стрелкой «^»: перетащите их на панель.', 'Info') }
 }
+$signItem = Add-Item $menu.Items 'Знак % у цифр (без него цифры крупнее)' $null {
+    $script:sign = -not $script:sign
+    $script:shown = ''
+    Save-Settings
+    Update-Icon
+}
 [void](Add-Item $menu.Items 'Батарея и тест автономности...' $null { Show-Battery })
 [void](Add-Item $menu.Items 'Открыть лог' $null { Start-Process notepad.exe $engine.LogFile })
 [void]$menu.Items.Add('-')
@@ -394,8 +409,12 @@ $icon.ContextMenuStrip = $menu
 $number.ContextMenuStrip = $menu
 $menu.add_Opening({
     $percentItem.Checked = $script:percent
+    $signItem.Checked = $script:sign
     foreach ($i in $limits) { $i.Checked = (-not $engine.FullOnce -and $engine.Limit -eq [int]$i.Tag) }
     $once.Checked = $engine.FullOnce
+    $own = -not $engine.FullOnce -and $engine.Limit -and (@(60, 70, 80, 90) -notcontains $engine.Limit)
+    $ownLimit.Checked = [bool]$own
+    $ownLimit.Text = if ($own) { "Свой лимит: $($engine.Limit) %" } else { 'Свой лимит...' }
     try {
         $overlay = [MbEngine]::GetOverlay()
         $max = Get-Setting 'PROCTHROTTLEMAX'
@@ -531,41 +550,52 @@ function Add-Digits($g, [string]$text, [float]$cx, [float]$cy, [float]$w, [float
     $brush.Dispose(); $path.Dispose(); $family.Dispose(); $m.Dispose()
 }
 function New-Canvas([int]$n) {
-    $bmp = New-Object Drawing.Bitmap $n, $n
+    $bmp = New-Object Drawing.Bitmap (4 * $n), (4 * $n)
     $g = [Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = 'AntiAlias'
     $g.PixelOffsetMode = 'HighQuality'
+    $g.ScaleTransform(4, 4)
     $bmp, $g
 }
-# цифры и знак % поменьше, вписанные в значок
+# цифры (и знак %) без искажения пропорций, как у системного процента
 function Add-Percent($g, [int]$value, [int]$n, $color) {
     $family = New-Object Drawing.FontFamily 'Segoe UI'
     $format = [Drawing.StringFormat]::GenericTypographic
-    $bold = [int][Drawing.FontStyle]::Bold
+    $style = [int][Drawing.FontStyle]::Regular
     $path = New-Object Drawing.Drawing2D.GraphicsPath
-    $path.AddString([string]$value, $family, $bold, 100, (New-Object Drawing.PointF 0, 0), $format)
-    $digits = $path.GetBounds()
-    $sign = New-Object Drawing.Drawing2D.GraphicsPath
-    $sign.AddString('%', $family, $bold, 68, (New-Object Drawing.PointF 0, 0), $format)
-    $box = $sign.GetBounds()
-    $shift = New-Object Drawing.Drawing2D.Matrix
-    $shift.Translate(($digits.Right + 5 - $box.Left), ($digits.Bottom - $box.Bottom))
-    $sign.Transform($shift)
-    $path.AddPath($sign, $false)
+    $path.AddString([string]$value, $family, $style, 100, (New-Object Drawing.PointF 0, 0), $format)
+    if ($script:sign) {
+        $digits = $path.GetBounds()
+        $signPath = New-Object Drawing.Drawing2D.GraphicsPath
+        $signPath.AddString('%', $family, $style, 80, (New-Object Drawing.PointF 0, 0), $format)
+        $box = $signPath.GetBounds()
+        $shift = New-Object Drawing.Drawing2D.Matrix
+        $shift.Translate(($digits.Right + 4 - $box.Left), ($digits.Bottom - $box.Bottom))
+        $signPath.Transform($shift)
+        $path.AddPath($signPath, $false)
+        $signPath.Dispose(); $shift.Dispose()
+    }
     $all = $path.GetBounds()
-    $sy = ($n * 0.62) / $all.Height
-    $sx = [Math]::Min($sy, $n / $all.Width)
+    $scale = [Math]::Min(($n * 0.6) / $all.Height, $n / $all.Width)
     $m = New-Object Drawing.Drawing2D.Matrix
     $m.Translate($n / 2, $n / 2)
-    $m.Scale($sx, $sy)
+    $m.Scale($scale, $scale)
     $m.Translate(-($all.X + $all.Width / 2), -($all.Y + $all.Height / 2))
     $path.Transform($m)
     $brush = New-Object Drawing.SolidBrush $color
     $g.FillPath($brush, $path)
-    $brush.Dispose(); $path.Dispose(); $sign.Dispose(); $family.Dispose(); $shift.Dispose(); $m.Dispose()
+    $brush.Dispose(); $path.Dispose(); $family.Dispose(); $m.Dispose()
 }
 function Set-Icon($target, [string]$name, $bmp, $g) {
-    $new = $bmp.GetHicon()
+    $n = [int]($bmp.Width / 4)
+    $small = New-Object Drawing.Bitmap $n, $n
+    $sg = [Drawing.Graphics]::FromImage($small)
+    $sg.InterpolationMode = 'HighQualityBicubic'
+    $sg.PixelOffsetMode = 'HighQuality'
+    $sg.DrawImage($bmp, 0, 0, $n, $n)
+    $sg.Dispose()
+    $new = $small.GetHicon()
+    $small.Dispose()
     $target.Icon = [Drawing.Icon]::FromHandle($new)
     if ($script:handles[$name]) { [void][MbEngine]::DestroyIcon($script:handles[$name]) }
     $script:handles[$name] = $new
@@ -581,7 +611,7 @@ function Update-Icon {
     $mode = if ($engine.FullOnce) { 'разово 100 %' } elseif ($engine.Limit) { "лимит $($engine.Limit) %" } else { 'без лимита' }
     $text = "$($engine.Real) % | $mode | $state"
     $light = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue).SystemUsesLightTheme
-    $key = "$text|$light|$($script:percent)"
+    $key = "$text|$light|$($script:percent)|$($script:sign)"
     if ($key -eq $script:shown) { return }
     $script:shown = $key
     $icon.Text = $text.Substring(0, [Math]::Min(63, $text.Length))
@@ -629,8 +659,8 @@ function Update-Icon {
         Add-Digits $g '!' ($bw / 2) ($n / 2) $iw $ih $ink $null 0
     } elseif ($engine.Plugged -and -not $engine.Holding) {
         # молния ровно по центру корпуса, чуть выше и ниже него
-        $zh = [float]($bh + 2)
-        $zw = [float]($zh * 0.62)
+        $zh = [float]($bh - 2)
+        $zw = [float]($zh * 0.6)
         $left = [float]($bw / 2 - $zw / 2)
         $top = [float]($n / 2 - $zh / 2)
         $bolt = New-Object 'Drawing.PointF[]' 6
@@ -640,7 +670,7 @@ function Update-Icon {
             $i++
         }
         $g.CompositingMode = 'SourceCopy'
-        $gapPen = New-Object Drawing.Pen ([Drawing.Color]::Transparent), ([float](1.5 * $line))
+        $gapPen = New-Object Drawing.Pen ([Drawing.Color]::Transparent), ([float]2.4)
         $g.DrawPolygon($gapPen, $bolt)
         $g.CompositingMode = 'SourceOver'
         $g.FillPolygon($brush, $bolt)
