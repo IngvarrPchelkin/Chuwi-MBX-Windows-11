@@ -271,8 +271,6 @@ if (-not $single.WaitOne(0)) {
     return
 }
 
-$script:percent = $false
-$script:sign = $true
 $cfg = Join-Path $env:LOCALAPPDATA 'minibook-limit.json'
 $engine = New-Object MbEngine
 $engine.LogFile = Join-Path $env:LOCALAPPDATA 'minibook-limit.log'
@@ -288,21 +286,18 @@ try {
 if (Test-Path $cfg) {
     try {
         $json = Get-Content $cfg -Raw | ConvertFrom-Json
-        $script:percent = [bool]$json.Percent
-        if ($null -ne $json.Sign) { $script:sign = [bool]$json.Sign }
         $saved = [int]$json.Limit
         if ($saved -eq 0 -or ($saved -ge 30 -and $saved -le 99)) { $engine.Limit = $saved }
     } catch { }
 }
 
 $icon = New-Object Windows.Forms.NotifyIcon
-$number = New-Object Windows.Forms.NotifyIcon
 $menu = New-Object Windows.Forms.ContextMenuStrip
 $history = Join-Path $env:LOCALAPPDATA 'minibook-runtime.csv'
 $script:test = $null
 $script:window = $null
 
-function Save-Settings { @{ Limit = $engine.Limit; Percent = $script:percent; Sign = $script:sign } | ConvertTo-Json | Set-Content $cfg }
+function Save-Settings { @{ Limit = $engine.Limit } | ConvertTo-Json | Set-Content $cfg }
 function Set-Limit([int]$value) {
     $engine.FullOnce = $false
     $engine.Limit = $value
@@ -386,19 +381,6 @@ $customOther = Add-Item $customMenu.DropDownItems 'Другое значение
 }
 [void]$menu.Items.Add('-')
 
-$percentItem = Add-Item $menu.Items 'Проценты отдельным значком' $null {
-    $script:percent = -not $script:percent
-    $script:shown = ''
-    Save-Settings
-    Update-Icon
-    if ($script:percent) { $icon.ShowBalloonTip(8000, 'MiniBook', 'Если цифр не видно, они под стрелкой «^»: перетащите их на панель.', 'Info') }
-}
-$signItem = Add-Item $menu.Items 'Знак % у цифр (без него цифры крупнее)' $null {
-    $script:sign = -not $script:sign
-    $script:shown = ''
-    Save-Settings
-    Update-Icon
-}
 [void](Add-Item $menu.Items 'Батарея и тест автономности...' $null { Show-Battery })
 [void](Add-Item $menu.Items 'Открыть лог' $null { Start-Process notepad.exe $engine.LogFile })
 [void]$menu.Items.Add('-')
@@ -406,10 +388,7 @@ $signItem = Add-Item $menu.Items 'Знак % у цифр (без него циф
 $icon.ContextMenuStrip = $menu
 
 # Галочки обновляются при открытии меню
-$number.ContextMenuStrip = $menu
 $menu.add_Opening({
-    $percentItem.Checked = $script:percent
-    $signItem.Checked = $script:sign
     foreach ($i in $limits) { $i.Checked = (-not $engine.FullOnce -and $engine.Limit -eq [int]$i.Tag) }
     $once.Checked = $engine.FullOnce
     $own = -not $engine.FullOnce -and $engine.Limit -and (@(60, 70, 80, 90) -notcontains $engine.Limit)
@@ -514,7 +493,7 @@ function Update-Window {
 
 # ---- рисование значка
 $script:shown = ''
-$script:handles = @{}
+$script:handle = [IntPtr]::Zero
 function New-RoundRect([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
     $d = [Math]::Max(1, 2 * $r)
     $path = New-Object Drawing.Drawing2D.GraphicsPath
@@ -524,82 +503,6 @@ function New-RoundRect([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
     $path.AddArc($x, $y + $h - $d, $d, $d, 90, 90)
     $path.CloseFigure()
     $path
-}
-# цифры, вписанные в прямоугольник w x h с центром (cx, cy)
-function Add-Digits($g, [string]$text, [float]$cx, [float]$cy, [float]$w, [float]$h, $color, $outline, [float]$pen) {
-    $path = New-Object Drawing.Drawing2D.GraphicsPath
-    $family = New-Object Drawing.FontFamily 'Segoe UI'
-    $path.AddString($text, $family, [int][Drawing.FontStyle]::Bold, 100,
-        (New-Object Drawing.PointF 0, 0), [Drawing.StringFormat]::GenericTypographic)
-    $box = $path.GetBounds()
-    $sy = $h / $box.Height
-    $sx = [Math]::Min($sy, $w / $box.Width)
-    $m = New-Object Drawing.Drawing2D.Matrix
-    $m.Translate($cx, $cy)
-    $m.Scale($sx, $sy)
-    $m.Translate(-($box.X + $box.Width / 2), -($box.Y + $box.Height / 2))
-    $path.Transform($m)
-    if ($outline) {
-        $p = New-Object Drawing.Pen $outline, $pen
-        $p.LineJoin = 'Round'
-        $g.DrawPath($p, $path)
-        $p.Dispose()
-    }
-    $brush = New-Object Drawing.SolidBrush $color
-    $g.FillPath($brush, $path)
-    $brush.Dispose(); $path.Dispose(); $family.Dispose(); $m.Dispose()
-}
-function New-Canvas([int]$n) {
-    $bmp = New-Object Drawing.Bitmap (4 * $n), (4 * $n)
-    $g = [Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = 'AntiAlias'
-    $g.PixelOffsetMode = 'HighQuality'
-    $g.ScaleTransform(4, 4)
-    $bmp, $g
-}
-# цифры (и знак %) без искажения пропорций, как у системного процента
-function Add-Percent($g, [int]$value, [int]$n, $color) {
-    $family = New-Object Drawing.FontFamily 'Segoe UI'
-    $format = [Drawing.StringFormat]::GenericTypographic
-    $style = [int][Drawing.FontStyle]::Regular
-    $path = New-Object Drawing.Drawing2D.GraphicsPath
-    $path.AddString([string]$value, $family, $style, 100, (New-Object Drawing.PointF 0, 0), $format)
-    if ($script:sign) {
-        $digits = $path.GetBounds()
-        $signPath = New-Object Drawing.Drawing2D.GraphicsPath
-        $signPath.AddString('%', $family, $style, 80, (New-Object Drawing.PointF 0, 0), $format)
-        $box = $signPath.GetBounds()
-        $shift = New-Object Drawing.Drawing2D.Matrix
-        $shift.Translate(($digits.Right + 4 - $box.Left), ($digits.Bottom - $box.Bottom))
-        $signPath.Transform($shift)
-        $path.AddPath($signPath, $false)
-        $signPath.Dispose(); $shift.Dispose()
-    }
-    $all = $path.GetBounds()
-    $scale = [Math]::Min(($n * 0.6) / $all.Height, $n / $all.Width)
-    $m = New-Object Drawing.Drawing2D.Matrix
-    $m.Translate($n / 2, $n / 2)
-    $m.Scale($scale, $scale)
-    $m.Translate(-($all.X + $all.Width / 2), -($all.Y + $all.Height / 2))
-    $path.Transform($m)
-    $brush = New-Object Drawing.SolidBrush $color
-    $g.FillPath($brush, $path)
-    $brush.Dispose(); $path.Dispose(); $family.Dispose(); $m.Dispose()
-}
-function Set-Icon($target, [string]$name, $bmp, $g) {
-    $n = [int]($bmp.Width / 4)
-    $small = New-Object Drawing.Bitmap $n, $n
-    $sg = [Drawing.Graphics]::FromImage($small)
-    $sg.InterpolationMode = 'HighQualityBicubic'
-    $sg.PixelOffsetMode = 'HighQuality'
-    $sg.DrawImage($bmp, 0, 0, $n, $n)
-    $sg.Dispose()
-    $new = $small.GetHicon()
-    $small.Dispose()
-    $target.Icon = [Drawing.Icon]::FromHandle($new)
-    if ($script:handles[$name]) { [void][MbEngine]::DestroyIcon($script:handles[$name]) }
-    $script:handles[$name] = $new
-    $g.Dispose(); $bmp.Dispose()
 }
 function Update-Icon {
     $state = if ($engine.Error) { 'ошибка, смотрите лог' }
@@ -611,80 +514,57 @@ function Update-Icon {
     $mode = if ($engine.FullOnce) { 'разово 100 %' } elseif ($engine.Limit) { "лимит $($engine.Limit) %" } else { 'без лимита' }
     $text = "$($engine.Real) % | $mode | $state"
     $light = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction SilentlyContinue).SystemUsesLightTheme
-    $key = "$text|$light|$($script:percent)|$($script:sign)"
+    $key = "$text|$light"
     if ($key -eq $script:shown) { return }
     $script:shown = $key
     $icon.Text = $text.Substring(0, [Math]::Min(63, $text.Length))
-    $number.Text = $icon.Text
 
     $ink = if ($light -eq 1) { [Drawing.Color]::Black } else { [Drawing.Color]::White }
-    # заливка: заряд - зелёный, стоп по лимиту - жёлтый, батарея - как рамка, мало или ошибка - красный
-    $color = if ($engine.Error -or $engine.Real -lt 1) { [Drawing.Color]::Firebrick }
-        elseif ($engine.Holding) { [Drawing.ColorTranslator]::FromHtml('#E9A302') }
-        elseif ($engine.Plugged) { [Drawing.ColorTranslator]::FromHtml('#9FD89F') }
-        elseif ($engine.Real -le 20) { [Drawing.Color]::FromArgb(232, 80, 70) }
-        else { $ink }
+    # заряжается - зелёный, поддержание лимита - оранжевый, батарея - серый, мало или ошибка - красный
+    $color = [Drawing.Color]::DimGray
+    if ($engine.Error -or $engine.Real -lt 1) { $color = [Drawing.Color]::Firebrick }
+    elseif ($engine.Holding) { $color = [Drawing.Color]::DarkOrange }
+    elseif ($engine.Plugged) { $color = [Drawing.Color]::ForestGreen }
+    elseif ($engine.Real -le 20) { $color = [Drawing.Color]::Firebrick }
+    $frame = $ink
 
-    # всё в целых пикселях, чтобы края были чёткими
     $n = [Windows.Forms.SystemInformation]::SmallIconSize.Width
-    $line = [int][Math]::Max(2, [Math]::Round($n * 0.09))
-    $bh = [int][Math]::Round($n * 0.66)
-    if (($n - $bh) % 2) { $bh++ }
-    $nub = [int][Math]::Max(2, [Math]::Floor($n / 12))
-    $bw = $n - $nub
-    $y = [int](($n - $bh) / 2)
-    $r = [int][Math]::Round($n * 0.17)
+    $line = [Math]::Max(1, [int][Math]::Floor($n / 16))
 
-    $bmp, $g = New-Canvas $n
-    $brush = New-Object Drawing.SolidBrush $ink
-
-    # толстая рамка: заливаем корпус и вырезаем середину
-    $outer = New-RoundRect 0 $y $bw $bh $r
-    $g.FillPath($brush, $outer)
-    $hole = New-RoundRect $line ($y + $line) ($bw - 2 * $line) ($bh - 2 * $line) ([Math]::Max(1, $r - $line))
+    $bmp = New-Object Drawing.Bitmap $n, $n
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = 'AntiAlias'
+    $g.PixelOffsetMode = 'HighQuality'
+    # белая скруглённая рамка, прозрачный зазор, внутри цветная заливка
+    $outer = New-RoundRect 0 0 $n $n ($n * 0.22)
+    $gap = New-RoundRect $line $line ($n - 2 * $line) ($n - 2 * $line) ($n * 0.22 - $line)
+    $fill = New-RoundRect (2 * $line) (2 * $line) ($n - 4 * $line) ($n - 4 * $line) ($n * 0.22 - 2 * $line)
+    $g.FillPath((New-Object Drawing.SolidBrush $frame), $outer)
     $g.CompositingMode = 'SourceCopy'
-    $g.FillPath([Drawing.Brushes]::Transparent, $hole)
+    $g.FillPath([Drawing.Brushes]::Transparent, $gap)
     $g.CompositingMode = 'SourceOver'
-    $g.FillRectangle($brush, $bw, [int]($y + [Math]::Round($bh * 0.3)), $nub, [int]($bh - 2 * [Math]::Round($bh * 0.3)))
+    $g.FillPath((New-Object Drawing.SolidBrush ($color)), $fill)
 
-    # заливка по уровню, зазор от рамки 1 пиксель
-    $ix = $line + 1
-    $iw = $bw - 2 * $ix
-    $ih = $bh - 2 * $ix
-    $fw = [int][Math]::Round($iw * [Math]::Max(0, $engine.Real) / 100)
-    $fillBrush = New-Object Drawing.SolidBrush $color
-    if ($fw -gt 0) { $g.FillRectangle($fillBrush, $ix, ($y + $ix), $fw, $ih) }
-
-    if ($engine.Error) {
-        Add-Digits $g '!' ($bw / 2) ($n / 2) $iw $ih $ink $null 0
-    } elseif ($engine.Plugged -and -not $engine.Holding) {
-        # молния ровно по центру корпуса, чуть выше и ниже него
-        $zh = [float]($bh - 2)
-        $zw = [float]($zh * 0.6)
-        $left = [float]($bw / 2 - $zw / 2)
-        $top = [float]($n / 2 - $zh / 2)
-        $bolt = New-Object 'Drawing.PointF[]' 6
-        $i = 0
-        foreach ($p in @(@(0.66, 0.0), @(0.0, 0.58), @(0.43, 0.58), @(0.34, 1.0), @(1.0, 0.42), @(0.57, 0.42))) {
-            $bolt[$i] = New-Object Drawing.PointF ([float]($left + $p[0] * $zw)), ([float]($top + $p[1] * $zh))
-            $i++
-        }
-        $g.CompositingMode = 'SourceCopy'
-        $gapPen = New-Object Drawing.Pen ([Drawing.Color]::Transparent), ([float]2.4)
-        $g.DrawPolygon($gapPen, $bolt)
-        $g.CompositingMode = 'SourceOver'
-        $g.FillPolygon($brush, $bolt)
-        $gapPen.Dispose()
-    }
-    $outer.Dispose(); $hole.Dispose(); $brush.Dispose(); $fillBrush.Dispose()
-    Set-Icon $icon 'battery' $bmp $g
-
-    if ($script:percent) {
-        $bmp, $g = New-Canvas $n
-        Add-Percent $g ([Math]::Max(0, $engine.Real)) $n $ink
-        Set-Icon $number 'number' $bmp $g
-    }
-    $number.Visible = $script:percent
+    # цифры подгоняются под внутреннее поле
+    $digits = New-Object Drawing.Drawing2D.GraphicsPath
+    $family = New-Object Drawing.FontFamily 'Segoe UI'
+    $digits.AddString([string][Math]::Max(0, $engine.Real), $family, [int][Drawing.FontStyle]::Bold, 100,
+        (New-Object Drawing.PointF 0, 0), [Drawing.StringFormat]::GenericTypographic)
+    $box = $digits.GetBounds()
+    $inner = $n - 4 * $line
+    $scale = [Math]::Min(($inner - $line) / $box.Width, ($inner * 0.68) / $box.Height)
+    $m = New-Object Drawing.Drawing2D.Matrix
+    $m.Translate($n / 2, $n / 2)
+    $m.Scale($scale, $scale)
+    $m.Translate(-($box.X + $box.Width / 2), -($box.Y + $box.Height / 2))
+    $digits.Transform($m)
+    $g.FillPath([Drawing.Brushes]::White, $digits)
+    $outer.Dispose(); $gap.Dispose(); $fill.Dispose(); $digits.Dispose(); $family.Dispose(); $m.Dispose()
+    $new = $bmp.GetHicon()
+    $icon.Icon = [Drawing.Icon]::FromHandle($new)
+    if ($script:handle -ne [IntPtr]::Zero) { [void][MbEngine]::DestroyIcon($script:handle) }
+    $script:handle = $new
+    $g.Dispose(); $bmp.Dispose()
 }
 
 $timer = New-Object Windows.Forms.Timer
@@ -709,8 +589,6 @@ try {
 } finally {
     $timer.Stop()
     $icon.Visible = $false
-    $number.Visible = $false
     $icon.Dispose()
-    $number.Dispose()
     $engine.Stop()
 }
