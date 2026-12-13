@@ -131,7 +131,6 @@ public class MbEngine {
     public string LogFile;
     volatile bool stop;
     Thread worker;
-    int[] control;   // адреса, которых достаточно, чтобы EC обнулил ток
 
     void Log(string text) {
         try { File.AppendAllText(LogFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + text + "\r\n", Encoding.UTF8); }
