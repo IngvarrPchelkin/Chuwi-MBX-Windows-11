@@ -159,6 +159,8 @@ public class MbEngine {
     }
 
     // Держит "100 %" для EC и настоящий остаток для Windows
+    int ticks, samples, leaks;
+
     void Hold(int[] addr, int ms) {
         int full = Read(0x0488) | (Read(0x0489) << 8);
         if (full < 2000 || full > 4500) throw new Exception("Неожиданная полная ёмкость " + full);
@@ -173,7 +175,9 @@ public class MbEngine {
                     if ((Read(0x048F) | (Read(0x0490) << 8)) != rc) { Put(0x048F, rc & 0xFF); Put(0x0490, rc >> 8); }
                     if (Array.IndexOf(addr, 0x0493) < 0 && Read(0x0493) != real) Put(0x0493, real);
                 }
-                Thread.Sleep(3);
+                // замер: идёт ли заряд, пока мы его держим
+                if (++ticks % 8 == 0) { samples++; if (Word(0x0584) != 0) leaks++; }
+                Thread.Sleep(1);
             }
         } finally { timeEndPeriod(2); }
     }
@@ -189,17 +193,6 @@ public class MbEngine {
             int rc = full * real / 100;
             Put(0x048F, rc & 0xFF); Put(0x0490, rc >> 8);
         }
-    }
-
-    bool Select() {
-        int[][] options = { new int[] { 0x050F }, new int[] { 0x0493 }, new int[] { 0x0493, 0x050F } };
-        foreach (int[] o in options) {
-            Hold(o, 6000);
-            if (stop || !OnAc()) return false;
-            Log("проба " + o.Length + " адр. (первый " + o[0].ToString("X3") + "): " + State());
-            if (Word(0x0584) == 0) { control = o; return true; }
-        }
-        throw new Exception("EC не обнулил ток ни в одном варианте");
     }
 
     void Run() {
@@ -238,12 +231,7 @@ public class MbEngine {
                 }
                 if (!Holding) { failures = 0; Error = null; Thread.Sleep(1000); continue; }
 
-                if (control == null) {
-                    if (real >= 97) Hold(new int[] { 0x0493, 0x050F }, 1000);
-                    else Select();
-                    continue;
-                }
-                Hold(control, 1000);
+                Hold(new int[] { 0x0493, 0x050F }, 1000);
 
                 // если "настоящий" процент поехал вслед за подменой, отпускаем и перечитываем
                 if (Math.Abs(Read(0x0723) - start) > 5) {
@@ -252,12 +240,16 @@ public class MbEngine {
                 }
                 if (Word(0x0584) != 0) charging++; else charging = 0;
                 if (charging == 5) Log("ВНИМАНИЕ: ток не нулевой при удержании: " + State());
-                if (DateTime.Now >= next) { Log(State()); next = DateTime.Now.AddMinutes(5); }
+                if (DateTime.Now >= next) {
+                    Log(State() + (samples > 0 ? " заряд шёл в " + (100 * leaks / samples) + " % замеров (" + samples + ")" : ""));
+                    samples = 0; leaks = 0;
+                    next = DateTime.Now.AddMinutes(5);
+                }
                 failures = 0; Error = null;
             } catch (Exception e) {
                 failures++;
                 Error = e.Message;
-                Holding = false; lastLimit = -1; control = null;
+                Holding = false; lastLimit = -1;
                 Log("Ошибка " + failures + ": " + e.Message);
                 try { Release(); } catch (Exception) { }
                 for (int i = 0; i < 100 && !stop; i++) Thread.Sleep(100);
