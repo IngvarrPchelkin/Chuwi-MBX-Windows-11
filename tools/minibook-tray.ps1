@@ -689,7 +689,7 @@ function Set-Preset($p) {
     }
     $icon.ShowBalloonTip(7000, 'MiniBook', $note, $(if ($now -eq $p.Max -and $mhz -eq $p.MHz) { 'Info' } else { 'Warning' }))
 }
-$modeMenu = Add-Item $menu.Items 'Режим работы' $null $null
+$modeMenu = Add-Item $menu.Items 'Производительность' $null $null
 $modes = @()
 foreach ($p in $presets) {
     $modes += Add-Item $modeMenu.DropDownItems $p.Name $p { param($sender, $e) Set-Preset $sender.Tag }
@@ -719,14 +719,17 @@ function Set-Cpu([hashtable]$values) {
     }
     powercfg /setactive $scheme
 }
-$cpuMenu = Add-Item $menu.Items 'Процессор' $null $null
+[void]$modeMenu.DropDownItems.Add('-')
+$tune = Add-Item $modeMenu.DropDownItems 'Тонкая настройка (выбор режима выше её перезапишет):' $null $null
+$tune.Enabled = $false
+$cpuMenu = $modeMenu
 $turbo = Add-Item $cpuMenu.DropDownItems 'Турбо-буст (без него только 0,8 ГГц)' $null {
     $on = (Get-Setting 'PERFBOOSTMODE') -ne 0
     Set-Cpu @{ PERFBOOSTMODE = $(if ($on) { 0 } else { 2 }) }
 }
-$eppMenu = Add-Item $cpuMenu.DropDownItems 'Профиль энергии (EPP)' $null $null
+$eppMenu = Add-Item $cpuMenu.DropDownItems 'Как охотно повышать частоту (EPP)' $null $null
 $epps = @()
-foreach ($p in @(@(80, 'Энергосбережение'), @(50, 'Сбалансированный'), @(0, 'Производительность'))) {
+foreach ($p in @(@(80, 'Неохотно (экономия)'), @(50, 'Обычно'), @(0, 'Сразу (производительность)'))) {
     $epps += Add-Item $eppMenu.DropDownItems $p[1] $p[0] { param($sender, $e) Set-Cpu @{ PERFEPP = [int]$sender.Tag } }
 }
 $coreMenu = Add-Item $cpuMenu.DropDownItems 'Активные ядра' $null $null
@@ -978,16 +981,21 @@ $menu.add_Opening({
     $ownLimit.Checked = [bool]$own
     $ownLimit.Text = if ($own) { "Свой лимит: $($engine.Limit) %" } else { 'Свой лимит...' }
     try {
-        $overlay = [MbEngine]::GetOverlay()
         $max = Get-Setting 'PROCTHROTTLEMAX'
         $mhz = Get-Setting 'PROCFREQMAX'
+        $boost = Get-Setting 'PERFBOOSTMODE'
+        $epp = Get-Setting 'PERFEPP'
+        $name = $null
         foreach ($i in $modes) {
-            $i.Checked = if ($i.Tag.Max -lt 100) { $max -lt 100 } else { $max -ge 100 -and $mhz -eq 0 -and $overlay -eq $i.Tag.Overlay }
+            $i.Checked = $max -eq $i.Tag.Max -and $mhz -eq $i.Tag.MHz -and $boost -eq $i.Tag.Boost -and $epp -eq $i.Tag.Epp
+            if ($i.Checked) { $name = $i.Tag.Name -replace ' \(.*$', '' }
         }
-        $custom = $max -ge 100 -and $mhz -gt 0
+        $custom = -not $name -and $mhz -gt 0
         $customMenu.Checked = $custom
         $customMenu.Text = if ($custom) { "Пользовательский (потолок $mhz МГц)" } else { 'Пользовательский (потолок частоты)' }
         foreach ($i in $customs) { $i.Checked = $custom -and $mhz -eq [int]$i.Tag }
+        if (-not $name) { $name = if ($custom) { "потолок $mhz МГц" } else { 'своя настройка' } }
+        $modeMenu.Text = "Производительность: $name"
     } catch { }
 })
 
@@ -1200,6 +1208,9 @@ function Step-Settings {
     # долгий разрыв между тиками значит, что ноутбук спал
     if (((Get-Date) - $script:lastTick).TotalSeconds -gt 30) {
         $engine.Log('Вышли из сна: проверяю настройки')
+        if ($engine.Limit -and -not $engine.FullOnce -and $engine.Real -gt $engine.Limit + 1) {
+            $icon.ShowBalloonTip(15000, 'MiniBook', "Во сне заряд поднялся до $($engine.Real) % (лимит $($engine.Limit) %). Чтобы опустить его, поработайте без кабеля.", 'Warning')
+        }
         $script:lastPlugged = $null
         $script:history30.Clear()
         if ($script:uvActive) {
