@@ -61,7 +61,7 @@ function Export-Nvram([string]$file) {
 function Find-Block($parts, $w) {
     $found = @($parts | Where-Object {
         $_ -match "(?m)^Token\t=$($w.Token)\t" -and $_ -match "(?m)^Offset\t=$($w.Offset)\s*$" -and
-        $_ -match "(?m)^Setup Question\t= $([regex]::Escape($w.Name))\s*$" })
+        $_ -match "(?m)^Setup Question\t=\s*$([regex]::Escape($w.Name))\s*$" })
     if ($found.Count -ne 1) { throw "Настройка «$($w.Name)» не найдена однозначно (найдено $($found.Count)). Ничего не менялось." }
     $found[0]
 }
