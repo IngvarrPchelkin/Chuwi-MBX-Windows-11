@@ -149,7 +149,7 @@ public class MbEngine {
         Sense();
         do {
             FanApply();
-            Thread.Sleep(FanMode == 0 ? 200 : 20);
+            Thread.Sleep(FanMode == 0 ? 200 : 50);
         } while (!stop && w.ElapsedMilliseconds < ms);
     }
 
@@ -241,20 +241,21 @@ public class MbEngine {
         int full = Read(0x0488) | (Read(0x0489) << 8);
         if (full < 2000 || full > 4500) throw new Exception("Неожиданная полная ёмкость " + full);
         System.Diagnostics.Stopwatch t = System.Diagnostics.Stopwatch.StartNew();
+        int real = Read(0x0723), i = 0;
         timeBeginPeriod(2);
         try {
             while (!stop && t.ElapsedMilliseconds < ms && OnAc()) {
-                int real = Read(0x0723);
+                // каждый проход проверяем только две главные ячейки, остальное реже: меньше нагрузка на порт
                 foreach (int a in addr) if (Read(a) != 100) Put(a, 100);
-                if (real >= 1 && real < 100) {
+                if (++i % 16 == 0) real = Read(0x0723);
+                if (i % 2 == 0 && real >= 1 && real < 100) {
                     int rc = full * real / 100;
                     if ((Read(0x048F) | (Read(0x0490) << 8)) != rc) { Put(0x048F, rc & 0xFF); Put(0x0490, rc >> 8); }
-                    if (Array.IndexOf(addr, 0x0493) < 0 && Read(0x0493) != real) Put(0x0493, real);
                 }
                 // замер: идёт ли заряд, пока мы его держим
                 if (++ticks % 8 == 0) { samples++; if (Word(0x0584) != 0) leaks++; }
                 if (ticks % 8 == 4) FanApply();
-                Thread.Sleep(1);
+                Thread.Sleep(4);
             }
         } finally { timeEndPeriod(2); }
     }
@@ -381,10 +382,25 @@ public class MbCpu {
         double unit = PowerUnit();
         v = (v & ~0x7FFFUL) | (ulong)Math.Round(pl1 / unit) | (1UL << 15);
         v = (v & ~(0x7FFFUL << 32)) | ((ulong)Math.Round(pl2 / unit) << 32) | (1UL << 47);
+        Set(0x610, v);
+    }
+    void Set(uint msr, ulong value) {
         ulong[] output = new ulong[1];
         IntPtr ret;
-        int rc = pawnio_execute(h, "ioctl_write_msr", new ulong[] { 0x610, v }, (IntPtr)2, output, IntPtr.Zero, out ret);
-        if (rc != 0) throw new Exception("Запись лимитов: 0x" + rc.ToString("X8"));
+        int rc = pawnio_execute(h, "ioctl_write_msr", new ulong[] { msr, value }, (IntPtr)2, output, IntPtr.Zero, out ret);
+        if (rc != 0) throw new Exception("Запись MSR 0x" + msr.ToString("X") + ": 0x" + rc.ToString("X8"));
+    }
+    // смещение напряжения: 0 = ядра, 2 = кэш; значения в мВ, только вниз
+    public int Offset(int plane) {
+        Set(0x150, 0x8000001000000000UL | ((ulong)plane << 40));
+        ulong v = Get(0x150);
+        if (((v >> 32) & 0xFF) != 0) throw new Exception("Процессор не отвечает на запрос напряжения, код " + ((v >> 32) & 0xFF));
+        return (int)Math.Round(((int)(uint)v >> 21) / 1.024);
+    }
+    public void SetOffset(int plane, int mv) {
+        if (mv > 0 || mv < -125) throw new Exception("Смещение только от -125 до 0 мВ");
+        uint code = (uint)((int)Math.Round(mv * 1.024) << 21);
+        Set(0x150, 0x8000001100000000UL | ((ulong)plane << 40) | code);
     }
     public int Temperature() {
         int tj = (int)((Get(0x1A2) >> 16) & 0xFF);
@@ -400,6 +416,56 @@ public class MbCpu {
         lastEnergy = e;
         clock = System.Diagnostics.Stopwatch.StartNew();
         return watts;
+    }
+}
+
+// Настройки активной схемы питания напрямую, без запуска powercfg
+public static class MbPower {
+    [DllImport("powrprof.dll")] static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr guid);
+    [DllImport("powrprof.dll")] static extern uint PowerReadACValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, out uint value);
+    [DllImport("powrprof.dll")] static extern uint PowerReadDCValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, out uint value);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+
+    public static string Scheme() {
+        IntPtr p;
+        if (PowerGetActiveScheme(IntPtr.Zero, out p) != 0) return "";
+        Guid g = (Guid)Marshal.PtrToStructure(p, typeof(Guid));
+        LocalFree(p);
+        return g.ToString();
+    }
+    public static int Value(string sub, string setting, bool ac) {
+        Guid scheme = new Guid(Scheme()), a = new Guid(sub), b = new Guid(setting);
+        uint v;
+        uint rc = ac ? PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref a, ref b, out v)
+                     : PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref a, ref b, out v);
+        return rc == 0 ? (int)v : -1;
+    }
+}
+
+public class MbCounters {
+    [StructLayout(LayoutKind.Explicit)]
+    public struct Value { [FieldOffset(0)] public uint Status; [FieldOffset(8)] public double Number; }
+    [DllImport("pdh.dll")] static extern uint PdhOpenQuery(IntPtr source, IntPtr user, out IntPtr query);
+    [DllImport("pdh.dll", CharSet=CharSet.Unicode)] static extern uint PdhAddEnglishCounterW(IntPtr query, string path, IntPtr user, out IntPtr counter);
+    [DllImport("pdh.dll")] static extern uint PdhCollectQueryData(IntPtr query);
+    [DllImport("pdh.dll")] static extern uint PdhGetFormattedCounterValue(IntPtr counter, uint format, IntPtr type, out Value value);
+
+    IntPtr query, perf, load;
+
+    public MbCounters() {
+        PdhOpenQuery(IntPtr.Zero, IntPtr.Zero, out query);
+        PdhAddEnglishCounterW(query, @"\Processor Information(_Total)\% Processor Performance", IntPtr.Zero, out perf);
+        PdhAddEnglishCounterW(query, @"\Processor Information(_Total)\% Processor Time", IntPtr.Zero, out load);
+        PdhCollectQueryData(query);
+    }
+    double Get(IntPtr counter) {
+        Value v;
+        return PdhGetFormattedCounterValue(counter, 0x200 | 0x8000, IntPtr.Zero, out v) == 0 ? v.Number : -1;
+    }
+    // [производительность % от базовой, загрузка %] с прошлого вызова
+    public double[] Read() {
+        PdhCollectQueryData(query);
+        return new double[] { Get(perf), Get(load) };
     }
 }
 
@@ -476,7 +542,7 @@ try {
 $st = @{ Limit = 80; Start = 0; Icon = 'ring'; HzAc = 0; HzDc = 0; BrightDc = 0; Pl1 = 0; Pl2 = 0
     Hud = $false; HudX = 40; HudY = 40; Calib = 0; HzSplit = $false; HzOne = 0; StayAwake = $false
     FanMode = 0; FanValue = 50; HudFields = 'temp,power,freq,fan,battery'; ChartFields = 'temp,power,rpm,battery'
-    Profiles = @() }
+    Profiles = @(); LidBefore = -1; Uv = 0; UvStart = $false }
 if (Test-Path $cfg) {
     try {
         $json = Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -557,8 +623,31 @@ foreach ($v in 0, 40, 50, 60, 70) {
     if ($null -ne $value) { $engine.Start_ = $value; Save-Settings }
 })
 $once = Add-Item $chargeMenu.DropDownItems 'Зарядить до 100 % один раз' $null { $engine.FullOnce = -not $engine.FullOnce }
-$stayItem = Add-Item $chargeMenu.DropDownItems 'Не засыпать на зарядке (чтобы лимит действовал)' $null {
-    $st.StayAwake = -not $st.StayAwake; Save-Settings
+# действие крышки от сети: на время «не засыпать» ставим «ничего», потом возвращаем прежнее
+function Set-LidAc([int]$value) {
+    $ErrorActionPreference = 'Continue'
+    $scheme = Get-Scheme
+    powercfg /setacvalueindex $scheme SUB_BUTTONS LIDACTION $value 2>&1 | Out-Null
+    powercfg /setactive $scheme
+}
+function Set-Stay([bool]$on) {
+    if ($on) {
+        if ([int]$st.LidBefore -lt 0) {
+            $st.LidBefore = [MbPower]::Value('4f971e89-eebd-4455-a8de-9e59040e7347', '5ca83367-6e45-459f-a27b-476b1d01c936', $true)
+        }
+        Set-LidAc 0
+    } elseif ([int]$st.LidBefore -ge 0) {
+        Set-LidAc ([int]$st.LidBefore)
+        $st.LidBefore = -1
+    }
+}
+$stayItem = Add-Item $chargeMenu.DropDownItems 'От сети не засыпать, в том числе с закрытой крышкой' $null {
+    $st.StayAwake = -not $st.StayAwake
+    Set-Stay $st.StayAwake
+    Save-Settings
+    if ($st.StayAwake) {
+        $icon.ShowBalloonTip(10000, 'MiniBook', 'На зарядке ноутбук не уснёт, и лимит будет действовать. Не убирайте его в сумку включённым.', 'Info')
+    }
 }
 $calibItem = Add-Item $chargeMenu.DropDownItems 'Калибровка батареи...' $null {
     if ($st.Calib) { $st.Calib = 0; $engine.FullOnce = $false; Save-Settings; return }
@@ -573,15 +662,13 @@ $presets = @(
     @{ Name = 'Тихий (0,8 ГГц)'; Max = 99; Min = 5; MHz = 800; Boost = 0; Epp = 80; Overlay = '961cc777-2547-4f9d-8174-7d86181b8a7a' },
     @{ Name = 'Сбалансированный (буст по необходимости)'; Max = 100; Min = 5; MHz = 0; Boost = 2; Epp = 50; Overlay = '00000000-0000-0000-0000-000000000000' },
     @{ Name = 'Производительный (всегда максимум)'; Max = 100; Min = 100; MHz = 0; Boost = 2; Epp = 0; Overlay = 'ded574b5-45a0-4f42-8737-46345c09c238' })
-function Get-Scheme {
-    [regex]::Match((powercfg /getactivescheme | Out-String), '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}').Value
-}
-# значение настройки процессора в активной схеме: для сети или для батареи
+function Get-Scheme { [MbPower]::Scheme() }
+# значение настройки в активной схеме: для сети или для батареи
+$guids = @{ PROCTHROTTLEMAX = 'bc5038f7-23e0-4960-96da-33abaf5935ec'; PROCTHROTTLEMIN = '893dee8e-2bef-41e0-89c6-b55d0929964c'
+    PROCFREQMAX = '75b0ae3f-bce0-45a7-8c89-c9611c25e100'; PERFBOOSTMODE = 'be337238-0d82-4146-a960-4f3749d470c7'
+    PERFEPP = '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'; CPMAXCORES = 'ea062031-0e34-4ff1-9b6d-eb1059334028' }
 function Get-Setting([string]$name) {
-    $hex = [regex]::Matches((powercfg /qh (Get-Scheme) SUB_PROCESSOR $name | Out-String), '0x[0-9a-fA-F]{8}')
-    if ($hex.Count -lt 2) { return -1 }
-    $k = if ($engine.Plugged) { $hex.Count - 2 } else { $hex.Count - 1 }
-    [Convert]::ToInt32($hex[$k].Value, 16)
+    [MbPower]::Value('54533251-82be-4824-96c1-47b60b740d00', $guids[$name], [bool]$engine.Plugged)
 }
 function Set-Preset($p) {
     $ErrorActionPreference = 'Continue'   # не всякая настройка есть в любой схеме
@@ -659,6 +746,7 @@ foreach ($v in 100, 75, 50, 25) {
 }
 $cores[3].ForeColor = [Drawing.Color]::Red
 [void](Add-Item $cpuMenu.DropDownItems 'Лимит мощности PL1 / PL2...' $null { Show-Power })
+[void](Add-Item $cpuMenu.DropDownItems 'Андервольт...' $null { Show-Undervolt })
 $cpuMenu.add_DropDownOpening({
     try {
         $turbo.Checked = (Get-Setting 'PERFBOOSTMODE') -ne 0
@@ -869,6 +957,7 @@ $autoItem = Add-Item $menu.Items 'Запускать при входе в Window
     try {
         if (Test-Autostart) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
         else { Register-Autostart }
+        $script:autostart = Test-Autostart
     } catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MiniBook') }
 }
 [void](Add-Item $menu.Items 'Открыть лог' $null { Start-Process notepad.exe $engine.LogFile })
@@ -878,7 +967,7 @@ $icon.ContextMenuStrip = $menu
 
 # Галочки обновляются при открытии меню
 $menu.add_Opening({
-    $autoItem.Checked = Test-Autostart
+    $autoItem.Checked = $script:autostart
     $stayItem.Checked = [bool]$st.StayAwake
     foreach ($i in $styles) { $i.Checked = $i.Tag -eq $st.Icon }
     foreach ($i in $starts) { $i.Checked = $engine.Start_ -eq [int]$i.Tag }
@@ -1087,6 +1176,8 @@ $script:sample = $null
 $script:ghz = $null
 $script:load = $null
 $script:lastTick = Get-Date
+$counters = New-Object MbCounters
+$baseMhz = (Get-CimInstance Win32_Processor | Select-Object -First 1).MaxClockSpeed
 $script:tickNo = 0
 $script:lastPlugged = $null
 function Step-Sensors {
@@ -1094,14 +1185,9 @@ function Step-Sensors {
     if ($cpu) {
         try { $temp = $cpu.Temperature(); $watts = $cpu.Watts() } catch { }
     }
-    if ($script:tickNo % 2 -eq 0 -and ($script:hud -or $script:stats)) {
-        try {
-            $p = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'"
-            $script:ghz = [Math]::Round($p.ProcessorFrequency * $p.PercentProcessorPerformance / 100000, 2)
-            $script:load = [int]$p.PercentProcessorTime
-        } catch { }
-    }
-    if (-not ($script:hud -or $script:stats)) { $script:ghz = $null; $script:load = $null }
+    $c = $counters.Read()
+    if ($c[0] -ge 0) { $script:ghz = [Math]::Round($baseMhz * $c[0] / 100000, 2) }
+    if ($c[1] -ge 0) { $script:load = [int]$c[1] }
     $script:sample = [pscustomobject]@{ Time = Get-Date; Temp = $temp; Watts = [Math]::Round($watts, 1)
         Rpm = $engine.FanRpm; Fan = $engine.FanPercent; Battery = $engine.Real; Volt = $engine.Millivolts / 1000
         Board = $engine.TempBoard; Ghz = $script:ghz; Load = $script:load; Plugged = $engine.Plugged }
@@ -1116,6 +1202,9 @@ function Step-Settings {
         $engine.Log('Вышли из сна: проверяю настройки')
         $script:lastPlugged = $null
         $script:history30.Clear()
+        if ($script:uvActive) {
+            try { Set-Undervolt $script:uvActive } catch { $engine.Log($_.Exception.Message) }
+        }
     }
     $script:lastTick = Get-Date
     if ($script:test) { [MbEngine]::Awake($true, $true) }
@@ -1125,7 +1214,7 @@ function Step-Settings {
         $hz = [int]$(if (-not $st.HzSplit) { $st.HzOne } elseif ($engine.Plugged) { $st.HzAc } else { $st.HzDc })
         if ($hz -gt 0 -and -not [MbScreen]::Set($hz)) { $engine.Log("Не удалось включить $hz Гц") }
     }
-    if ($script:tickNo % 5 -eq 0 -and [int]$st.BrightDc -gt 0 -and -not $engine.Plugged) {
+    if ($script:tickNo % 10 -eq 0 -and [int]$st.BrightDc -gt 0 -and -not $engine.Plugged) {
         try {
             $now = (Get-CimInstance -Namespace root\wmi -ClassName WmiMonitorBrightness).CurrentBrightness
             if ($now -gt [int]$st.BrightDc) {
@@ -1244,7 +1333,8 @@ function Draw-Chart($g, $x, [float]$top, [float]$width, [float]$height) {
     $g.DrawString("$($x.Name): $last   (шкала 0-$($x.Max))", $font, [Drawing.Brushes]::White, [float]8, $top)
     $from = [Math]::Max(0, $count - 600)
     $points = New-Object 'System.Collections.Generic.List[System.Drawing.PointF]'
-    for ($i = $from; $i -lt $count; $i++) {
+    $skip = [Math]::Max(1, [int][Math]::Ceiling(($count - $from) / 150))
+    for ($i = $from; $i -lt $count; $i += $skip) {
         $raw = $script:history30[$i].($x.Field)
         if ($null -eq $raw) { continue }
         $v = [Math]::Max(0, [Math]::Min($x.Max, [double]$raw))
@@ -1317,6 +1407,95 @@ function Show-Stats {
     $f.Show()
 }
 
+# ---- андервольт
+# метка на диске: если после изменения напряжения ноутбук завис, при следующем запуске не применяем
+$uvMarker = Join-Path $env:LOCALAPPDATA 'minibook-undervolt.pending'
+$script:uvActive = 0
+$script:uvSince = $null
+if (Test-Path $uvMarker) {
+    Remove-Item $uvMarker
+    $st.UvStart = $false
+    $engine.Log("Прошлый андервольт $($st.Uv) мВ не продержался 5 минут: автоприменение выключено")
+}
+function Set-Undervolt([int]$mv) {
+    if (-not $cpu) { throw 'Нужен IntelMSR.bin рядом со скриптом.' }
+    if ($mv -lt 0) {
+        $f = [IO.File]::Create($uvMarker); $f.WriteByte(1); $f.Flush($true); $f.Close()
+    }
+    $cpu.SetOffset(0, $mv)
+    $cpu.SetOffset(2, $mv)
+    $core = $cpu.Offset(0); $cache = $cpu.Offset(2)
+    $engine.Log("Андервольт: задано $mv мВ, процессор сообщает ядра=$core кэш=$cache")
+    if ([Math]::Abs($core - $mv) -gt 2) {
+        Remove-Item $uvMarker -ErrorAction SilentlyContinue
+        $script:uvActive = 0
+        throw "Процессор не принял значение (сейчас $core мВ). Андервольт закрыт прошивкой: см. шаг 3 документации."
+    }
+    $script:uvActive = $mv
+    $script:uvSince = if ($mv -lt 0) { Get-Date } else { $null }
+    if ($mv -eq 0) { Remove-Item $uvMarker -ErrorAction SilentlyContinue }
+}
+function Step-Undervolt {
+    if ($script:uvSince -and ((Get-Date) - $script:uvSince).TotalMinutes -ge 5) {
+        Remove-Item $uvMarker -ErrorAction SilentlyContinue
+        $script:uvSince = $null
+    }
+}
+function Show-Undervolt {
+    if (-not $cpu) {
+        [void][Windows.Forms.MessageBox]::Show('Положите IntelMSR.bin рядом со скриптом и перезапустите значок.', 'MiniBook')
+        return
+    }
+    $scale = [Windows.Forms.SystemInformation]::SmallIconSize.Width / 16
+    $f = New-Object Windows.Forms.Form
+    $f.Text = 'MiniBook: андервольт'
+    $f.Font = New-Object Drawing.Font 'Segoe UI', 10
+    $f.AutoScaleMode = 'None'
+    $f.StartPosition = 'CenterScreen'
+    $f.FormBorderStyle = 'FixedDialog'
+    $f.ClientSize = New-Object Drawing.Size ([int](400 * $scale)), ([int](320 * $scale))
+    $script:uvLabel = New-Object Windows.Forms.Label
+    $script:uvLabel.SetBounds([int](12 * $scale), [int](8 * $scale), [int](376 * $scale), [int](24 * $scale))
+    $script:uvBar = New-Object Windows.Forms.TrackBar
+    $script:uvBar.Minimum = 0; $script:uvBar.Maximum = 25   # шаг 5 мВ
+    $script:uvBar.Value = [Math]::Min(25, [int](-[int]$st.Uv / 5))
+    $script:uvBar.SetBounds([int](12 * $scale), [int](34 * $scale), [int](376 * $scale), [int](45 * $scale))
+    $script:uvLabel.Text = "Снизить напряжение на: $($script:uvBar.Value * 5) мВ"
+    $script:uvBar.add_ValueChanged({ $script:uvLabel.Text = "Снизить напряжение на: $($script:uvBar.Value * 5) мВ" })
+    $script:uvInfo = New-Object Windows.Forms.Label
+    $script:uvInfo.SetBounds([int](12 * $scale), [int](84 * $scale), [int](376 * $scale), [int](110 * $scale))
+    try { $now = "Сейчас: $($cpu.Offset(0)) мВ." } catch { $now = $_.Exception.Message }
+    $script:uvInfo.Text = "$now Начинайте с 30 мВ и прибавляйте по 10, проверяя под нагрузкой. Слишком много: зависание или синий экран, перезагрузка всё сбрасывает. Несохранённую работу закройте."
+    $script:uvBoot = New-Object Windows.Forms.CheckBox
+    $script:uvBoot.Text = 'Применять при запуске (после проверки)'
+    $script:uvBoot.Checked = [bool]$st.UvStart
+    $script:uvBoot.SetBounds([int](12 * $scale), [int](198 * $scale), [int](376 * $scale), [int](28 * $scale))
+    $script:uvBoot.add_CheckedChanged({ $st.UvStart = $script:uvBoot.Checked; Save-Settings })
+    $apply = New-Object Windows.Forms.Button
+    $apply.Text = 'Применить'
+    $apply.SetBounds([int](12 * $scale), [int](234 * $scale), [int](376 * $scale), [int](32 * $scale))
+    $apply.add_Click({
+        try {
+            $mv = -5 * $script:uvBar.Value
+            $st.Uv = $mv; Save-Settings
+            Set-Undervolt $mv
+            $script:uvInfo.Text = "Принято: $mv мВ. Теперь нагрузите ноутбук (Cinebench 10 минут) и посмотрите, стабилен ли он."
+        } catch { $script:uvInfo.Text = $_.Exception.Message }
+    })
+    $reset = New-Object Windows.Forms.Button
+    $reset.Text = 'Вернуть 0 мВ'
+    $reset.SetBounds([int](12 * $scale), [int](274 * $scale), [int](376 * $scale), [int](32 * $scale))
+    $reset.add_Click({
+        try {
+            $st.Uv = 0; $script:uvBoot.Checked = $false; Save-Settings
+            Set-Undervolt 0; $script:uvBar.Value = 0
+            $script:uvInfo.Text = 'Напряжение заводское.'
+        } catch { $script:uvInfo.Text = $_.Exception.Message }
+    })
+    $f.Controls.AddRange(@($script:uvLabel, $script:uvBar, $script:uvInfo, $script:uvBoot, $apply, $reset))
+    $f.Show()
+}
+
 # ---- окно лимитов мощности
 function Show-Power {
     if (-not $cpu) {
@@ -1385,12 +1564,22 @@ function Show-Power {
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 1000
 $script:warned = $false
+$script:cpuUsed = 0
 $timer.add_Tick({
     $script:tickNo++
+    $watch = [Diagnostics.Stopwatch]::StartNew()
     try {
         Step-RuntimeTest; Step-Settings; Step-Sensors; Update-Icon; Update-Window; Update-Hud
-        if ($script:stats -and -not $script:stats.IsDisposed) { $script:canvas.Invalidate() }
+        if ($script:stats -and -not $script:stats.IsDisposed -and $script:tickNo % 3 -eq 0) { $script:canvas.Invalidate() }
     } catch { $engine.Log("Ошибка интерфейса: $($_.Exception.Message) (строка $($_.InvocationInfo.ScriptLineNumber))") }
+    if ($watch.ElapsedMilliseconds -gt 400) { $engine.Log("Медленный тик интерфейса: $($watch.ElapsedMilliseconds) мс") }
+    # раз в 5 минут пишем, сколько процессора берёт сам значок
+    if ($script:tickNo % 300 -eq 0) {
+        $used = [Diagnostics.Process]::GetCurrentProcess().TotalProcessorTime.TotalSeconds
+        $engine.Log(('Нагрузка значка: {0:N1} % всего процессора, удержание={1}' -f (($used - $script:cpuUsed) / 300 / [Environment]::ProcessorCount * 100), $engine.Holding))
+        $script:cpuUsed = $used
+    }
+    Step-Undervolt
     if ($engine.Error -and -not $script:warned) {
         $script:warned = $true
         $icon.ShowBalloonTip(10000, 'MiniBook: лимит сейчас не действует', $engine.Error, 'Warning')
@@ -1404,7 +1593,12 @@ try {
     Update-Icon
     $timer.Start()
     Show-Hud
-    if (-not (Test-Autostart)) {
+    if ($st.StayAwake) { Set-Stay $true }
+    if ($st.UvStart -and [int]$st.Uv -lt 0) {
+        try { Set-Undervolt ([int]$st.Uv) } catch { $engine.Log("Андервольт при запуске: $($_.Exception.Message)") }
+    }
+    $script:autostart = Test-Autostart
+    if (-not $script:autostart) {
         $icon.ShowBalloonTip(7000, 'MiniBook', 'Автозапуск выключен. Включить: меню значка, «Запускать при входе в Windows».', 'Info')
     }
     Write-Host 'Работает, значок в трее. Это окно не закрывайте (или установите автозапуск: -Install).'
@@ -1413,5 +1607,7 @@ try {
     $timer.Stop()
     $icon.Visible = $false
     $icon.Dispose()
+    Remove-Item $uvMarker -ErrorAction SilentlyContinue
+    if ($st.StayAwake) { Set-Stay $false; Save-Settings }
     $engine.Stop()
 }
