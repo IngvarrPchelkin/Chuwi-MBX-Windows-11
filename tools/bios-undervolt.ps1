@@ -88,7 +88,11 @@ $patch = "patch-$stamp.txt"
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot $patch), $header + ($changes -join ''), $latin)
 Write-Host "`nСоставлен файл $patch, блоков: $($changes.Count). Откройте его и проверьте." -ForegroundColor Cyan
 if (-not ($Apply -or $Revert)) { Write-Host 'Это была проверка, ничего не записано. Для записи: -Apply'; return }
-if ((Read-Host 'Записать в настройки BIOS? Напишите ДА') -ne 'ДА') { return }
+$answer = ([string](Read-Host 'Записать в настройки BIOS? Напишите ДА (или y) и нажмите Enter')).Trim()
+if (@('да', 'da', 'y', 'yes') -notcontains $answer) {
+    Write-Host "Отменено: получено «$answer». Ничего не записано." -ForegroundColor Yellow
+    return
+}
 
 & .\SCEWIN_64.exe /i /s $patch | Out-Host
 $after = Export-Nvram "after-$stamp.txt"
