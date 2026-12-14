@@ -10,13 +10,22 @@
     powershell -NoProfile -ExecutionPolicy Bypass -File .\bios-undervolt.ps1 -Apply     # записать
     powershell -NoProfile -ExecutionPolicy Bypass -File .\bios-undervolt.ps1 -Revert    # вернуть как с завода
 
+  Если из Windows напряжение не меняется, смещение можно записать в сам BIOS (кластер ядер и их кэш L2):
+    ... -File .\bios-undervolt.ps1 -Offset 30           # проверка
+    ... -File .\bios-undervolt.ps1 -Offset 30 -Apply    # записать -30 мВ
+    ... -File .\bios-undervolt.ps1 -Offset 0 -Apply     # убрать
+  Оно действует после каждой перезагрузки. Слишком большое значение может не дать ноутбуку загрузиться,
+  поэтому скрипт не пишет больше 50 мВ.
+
   Скрипт берёт СВЕЖУЮ выгрузку и составляет из неё маленький файл только с нужными блоками:
   старые и чужие дампы не используются. Запись в настройки BIOS всё равно несёт риск,
   что ноутбук не загрузится, а программатора для восстановления у вас нет.
 #>
 #Requires -RunAsAdministrator
-param([switch]$Apply, [switch]$Revert)
+param([switch]$Apply, [switch]$Revert, [int]$Offset = -1)
 $ErrorActionPreference = 'Stop'
+if ($Offset -gt 50) { throw 'Не больше 50 мВ.' }
+if ($Revert) { $Offset = 0 }
 Set-Location $PSScriptRoot
 
 if (-not (Test-Path .\SCEWIN_64.exe)) { throw 'Положите скрипт в папку, где лежит SCEWIN_64.exe.' }
@@ -28,6 +37,16 @@ $wanted = @(
     @{ Name = 'Overclocking Lock';    Token = '287';  Offset = '10E'; Open = '00'; Stock = '01' },
     @{ Name = 'OverClocking Feature'; Token = '286B'; Offset = '1D9'; Open = '01'; Stock = '00' },
     @{ Name = 'UnderVolt Protection'; Token = '378';  Offset = '381'; Open = '00'; Stock = '01' })
+
+# смещение напряжения: число в мВ и отдельный пункт со знаком (01 = минус)
+if ($Offset -ge 0) {
+    $prefix = if ($Offset -gt 0) { '01' } else { '00' }
+    $wanted += @(
+        @{ Name = 'Cluster 0 Voltage Offset';  Token = '3B2'; Offset = '315'; Number = $Offset },
+        @{ Name = 'Offset Prefix';             Token = '3B3'; Offset = '31D'; Open = $prefix; Stock = '00' },
+        @{ Name = 'E-core L2 Voltage Offset';  Token = '3E5'; Offset = '2B2'; Number = $Offset },
+        @{ Name = 'Offset Prefix';             Token = '3E6'; Offset = '2B4'; Open = $prefix; Stock = '00' })
+}
 
 $latin = [Text.Encoding]::GetEncoding(28591)   # байт в байт, чтобы не исказить файл
 function Export-Nvram([string]$file) {
@@ -57,6 +76,21 @@ function Set-Current([string]$block, [string]$value) {
     if (-not $options.Contains("[$value]")) { throw "Нет варианта [$value]." }
     $block.Substring(0, $i) + $options.Replace("[$value]", "*[$value]")
 }
+function Get-Value($block, $w) {
+    if ($w.ContainsKey('Number')) {
+        if ($block -match '(?m)^Value\t=<(\d+)>') { return $Matches[1] }
+        return $null
+    }
+    Get-Current $block
+}
+function Get-Need($w) {
+    if ($w.ContainsKey('Number')) { return [string]$w.Number }
+    if ($Revert) { $w.Stock } else { $w.Open }
+}
+function Set-Value([string]$block, $w, [string]$value) {
+    if ($w.ContainsKey('Number')) { return [regex]::Replace($block, '(?m)^(Value\t=)<\d+>', ('${1}<' + $value + '>')) }
+    Set-Current $block $value
+}
 # отмеченные значения всех настроек: чтобы после записи увидеть лишние изменения
 function Get-All($parts) {
     $all = @{}
@@ -77,10 +111,11 @@ $changes = @()
 Write-Host ''
 foreach ($w in $wanted) {
     $block = Find-Block $parts $w
-    $now = Get-Current $block
-    $need = if ($Revert) { $w.Stock } else { $w.Open }
-    Write-Host ('{0,-22} сейчас [{1}]  нужно [{2}]' -f $w.Name, $now, $need)
-    if ($now -ne $need) { $changes += (Set-Current $block $need) }
+    $now = Get-Value $block $w
+    if ($null -eq $now) { throw "Не удалось прочитать «$($w.Name)». Ничего не менялось." }
+    $need = Get-Need $w
+    Write-Host ('{0,-26} сейчас [{1}]  нужно [{2}]' -f $w.Name, $now, $need)
+    if ($now -ne $need) { $changes += (Set-Value $block $w $need) }
 }
 if (-not $changes) { Write-Host 'Всё уже так, менять нечего.' -ForegroundColor Green; return }
 
@@ -102,8 +137,8 @@ $expected = @($wanted | ForEach-Object { $_.Token })
 $extra = @($a.Keys | Where-Object { $expected -notcontains $_ -and $a[$_] -ne $b[$_] })
 $ok = $true
 foreach ($w in $wanted) {
-    $need = if ($Revert) { $w.Stock } else { $w.Open }
-    $now = Get-Current (Find-Block $after $w)
+    $need = Get-Need $w
+    $now = Get-Value (Find-Block $after $w) $w
     if ($now -ne $need) { $ok = $false; Write-Host "$($w.Name): не записалось, [$now]" -ForegroundColor Red }
 }
 if ($extra) {
