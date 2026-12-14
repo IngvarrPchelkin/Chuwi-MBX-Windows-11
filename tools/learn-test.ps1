@@ -208,7 +208,11 @@ try {
     if (($option -band 0xFF00) -ne 0x6400) { throw ('Неожиданный регистр 0x12: {0:X4}' -f $option) }
 
     Write-Host 'Будет включён разряд при воткнутом кабеле. Во время пробы не трогайте зарядку без нужды.'
-    if ((Read-Host 'Напишите ДА, чтобы начать') -ne 'ДА') { return }
+    $answer = ([string](Read-Host 'Напишите ДА (или y) и нажмите Enter')).Trim()
+    if (@('да', 'da', 'y', 'yes') -notcontains $answer) {
+        Write-Host "Проба не начата: получено «$answer». Ничего не менялось." -ForegroundColor Yellow
+        return
+    }
 
     $v0 = 0
     foreach ($i in 1..10) { $v0 += Volt; Start-Sleep 1 }
