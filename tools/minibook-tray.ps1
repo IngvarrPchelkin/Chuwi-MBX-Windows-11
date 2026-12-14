@@ -21,6 +21,20 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $task = 'MiniBook charge limit'
+function Test-Autostart {
+    $t = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    [bool]($t -and $t.Actions[0].Arguments -like "*$PSCommandPath*")
+}
+function Register-Autostart {
+    $user = "$env:USERDOMAIN\$env:USERNAME"
+    $arg = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath
+    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+    $t = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName $task -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
+}
 if ($Uninstall) {
     Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $task -Confirm:$false
@@ -28,16 +42,9 @@ if ($Uninstall) {
 }
 if ($Install) {
     Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-    $arg = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath
-    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
-    $t = New-ScheduledTaskTrigger -AtLogOn
-    $p = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -RunLevel Highest
-    $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $task -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
+    Register-Autostart
     Start-ScheduledTask -TaskName $task
-    Write-Host 'Установлено и запущено: значок появится в трее. Не перемещайте скрипт.'
-    return
+    Write-Host 'Автозапуск установлен, значок запущен. Папку со скриптом не перемещайте.'; return
 }
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
@@ -72,19 +79,22 @@ public class MbEngine {
     }
 
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint flags);
-    // на время теста автономности не даём ноутбуку уснуть и погасить экран
-    public static void KeepAwake(bool on) { SetThreadExecutionState(on ? 0x80000003u : 0x80000000u); }
+    // не даём уснуть (system) и погасить экран (screen)
+    public static void Awake(bool screen, bool system) {
+        SetThreadExecutionState(0x80000000u | (system ? 1u : 0u) | (screen ? 2u : 0u));
+    }
 
     IntPtr h;
     Mutex mutex = new Mutex(false, @"Global\Access_ISABUS.HTP.Method");
 
     // порог начала заряда: 0 = на 5 % ниже лимита
     public volatile int Start_;
-    // кулер: 0 авто, 1 не тише, 2 не громче, 3 постоянные обороты
+    // кулер: 0 авто, 1 не тише, 2 не громче, 3 постоянный %, 4 держать об/мин
     public volatile int FanMode, FanValue = 50;
     public volatile int FanRpm, FanPercent, TempCpu, TempBoard;
     public volatile bool FanHot;
-    int fanEc = -1, fanWritten = -1;
+    int fanEc = -1, fanWritten = -1, rpmDuty = -1, rpmWanted;
+    System.Diagnostics.Stopwatch rpmClock = System.Diagnostics.Stopwatch.StartNew();
 
     void PutFan(int duty) {
         // только этот регистр и только в пределах 30..72 %
@@ -104,7 +114,7 @@ public class MbEngine {
         if (fanWritten < 0) return;
         // если уже тепло, оставляем максимум: EC сам снизит
         PutFan(TempCpu >= 60 || fanEc < 0x4C ? 0xB8 : fanEc);
-        fanWritten = -1; FanHot = false;
+        fanWritten = -1; rpmDuty = -1; FanHot = false;
     }
     void FanApply() {
         int mode = FanMode;
@@ -115,6 +125,18 @@ public class MbEngine {
         if (t >= 75 || t <= 0 || t > 110) FanHot = true;
         else if (t <= 65) FanHot = false;
         int target = Math.Max(0x4C, Math.Min(0xB8, FanValue * 255 / 100));
+        if (mode == 4) {
+            // подбираем ШИМ по тахометру, раз в полторы секунды
+            if (rpmDuty < 0 || rpmWanted != FanValue) { rpmDuty = cur; rpmWanted = FanValue; }
+            int err = FanValue - FanRpm;
+            if (!FanHot && Math.Abs(err) > 100 && rpmClock.ElapsedMilliseconds >= 1500) {
+                int step = Math.Max(-8, Math.Min(8, err / 150));
+                if (step == 0) step = Math.Sign(err);
+                rpmDuty = Math.Max(0x4C, Math.Min(0xB8, rpmDuty + step));
+                rpmClock.Restart();
+            }
+            target = Math.Max(0x4C, Math.Min(0xB8, rpmDuty));
+        } else rpmDuty = -1;
         if (mode == 1) target = Math.Max(target, fanEc);
         else if (mode == 2) target = Math.Min(target, fanEc);
         if (FanHot) target = 0xB8;               // перегрев: всегда максимум
@@ -287,7 +309,7 @@ public class MbEngine {
                 if (FanMode != lastFan || FanValue != lastValue) { lastFan = FanMode; lastValue = FanValue; fanReport = DateTime.Now.AddSeconds(8); }
                 if (DateTime.Now >= fanReport) {
                     fanReport = lastFan == 0 ? DateTime.MaxValue : DateTime.Now.AddMinutes(5);
-                    Log("Кулер: режим=" + lastFan + " задано=" + lastValue + "% в регистре=" + FanPercent + "% обороты=" + FanRpm + " темп=" + TempCpu + (FanHot ? " ПЕРЕГРЕВ, максимум" : ""));
+                    Log("Кулер: режим=" + lastFan + " задано=" + lastValue + " в регистре=" + FanPercent + "% обороты=" + FanRpm + " темп=" + TempCpu + (FanHot ? " ПЕРЕГРЕВ, максимум" : ""));
                 }
                 if (was != Holding) {
                     if (!Holding) Release();
@@ -452,15 +474,22 @@ try {
     return
 }
 $st = @{ Limit = 80; Start = 0; Icon = 'ring'; HzAc = 0; HzDc = 0; BrightDc = 0; Pl1 = 0; Pl2 = 0
-    Hud = $false; HudX = 40; HudY = 40; Calib = 0 }
+    Hud = $false; HudX = 40; HudY = 40; Calib = 0; HzSplit = $false; HzOne = 0; StayAwake = $false
+    FanMode = 0; FanValue = 50; HudFields = 'temp,power,freq,fan,battery'; ChartFields = 'temp,power,rpm,battery'
+    Profiles = @() }
 if (Test-Path $cfg) {
     try {
-        $json = Get-Content $cfg -Raw | ConvertFrom-Json
+        $json = Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($k in @($st.Keys)) { if ($null -ne $json.$k) { $st[$k] = $json.$k } }
+        if ($null -eq $json.HzSplit -and ($st.HzAc -or $st.HzDc)) { $st.HzSplit = $true }
     } catch { }
 }
 if ([int]$st.Limit -eq 0 -or ([int]$st.Limit -ge 30 -and [int]$st.Limit -le 99)) { $engine.Limit = [int]$st.Limit }
 $engine.Start_ = [int]$st.Start
+$engine.FanValue = [int]$st.FanValue
+$engine.FanMode = [int]$st.FanMode
+if (@('digits', 'bar', 'ring') -notcontains $st.Icon) { $st.Icon = 'ring' }
+$st.Profiles = @($st.Profiles | Where-Object { $_ })
 
 # IntelMSR.bin нужен только для мощности, температуры и лимитов; без него остальное работает
 $cpu = $null
@@ -483,7 +512,7 @@ $script:window = $null
 
 function Save-Settings {
     $st.Limit = $engine.Limit; $st.Start = $engine.Start_
-    $st | ConvertTo-Json | Set-Content $cfg
+    $st | ConvertTo-Json -Depth 5 | Set-Content $cfg -Encoding UTF8
 }
 function Set-Limit([int]$value) {
     $engine.FullOnce = $false
@@ -528,6 +557,9 @@ foreach ($v in 0, 40, 50, 60, 70) {
     if ($null -ne $value) { $engine.Start_ = $value; Save-Settings }
 })
 $once = Add-Item $chargeMenu.DropDownItems 'Зарядить до 100 % один раз' $null { $engine.FullOnce = -not $engine.FullOnce }
+$stayItem = Add-Item $chargeMenu.DropDownItems 'Не засыпать на зарядке (чтобы лимит действовал)' $null {
+    $st.StayAwake = -not $st.StayAwake; Save-Settings
+}
 $calibItem = Add-Item $chargeMenu.DropDownItems 'Калибровка батареи...' $null {
     if ($st.Calib) { $st.Calib = 0; $engine.FullOnce = $false; Save-Settings; return }
     $answer = [Windows.Forms.MessageBox]::Show(
@@ -601,7 +633,7 @@ function Set-Cpu([hashtable]$values) {
     powercfg /setactive $scheme
 }
 $cpuMenu = Add-Item $menu.Items 'Процессор' $null $null
-$turbo = Add-Item $cpuMenu.DropDownItems 'Турбо-буст' $null {
+$turbo = Add-Item $cpuMenu.DropDownItems 'Турбо-буст (без него только 0,8 ГГц)' $null {
     $on = (Get-Setting 'PERFBOOSTMODE') -ne 0
     Set-Cpu @{ PERFBOOSTMODE = $(if ($on) { 0 } else { 2 }) }
 }
@@ -611,12 +643,21 @@ foreach ($p in @(@(80, 'Энергосбережение'), @(50, 'Сбалан�
     $epps += Add-Item $eppMenu.DropDownItems $p[1] $p[0] { param($sender, $e) Set-Cpu @{ PERFEPP = [int]$sender.Tag } }
 }
 $coreMenu = Add-Item $cpuMenu.DropDownItems 'Активные ядра' $null $null
+function Set-Cores([int]$percent) {
+    if ($percent -le 25) {
+        $answer = [Windows.Forms.MessageBox]::Show(
+            "С одним ядром ноутбук почти повиснет, вернуть настройку будет трудно. Она сохраняется и после перезагрузки.`n`nВсё равно оставить 1 ядро?",
+            'MiniBook: внимание', 'YesNo', 'Warning', 'Button2')
+        if ($answer -ne 'Yes') { return }
+    }
+    Set-Cpu @{ CPMAXCORES = $percent; CPMINCORES = $percent }
+}
 $cores = @()
 foreach ($v in 100, 75, 50, 25) {
-    $cores += Add-Item $coreMenu.DropDownItems ('{0} из 4' -f ($v / 25)) $v {
-        param($sender, $e) Set-Cpu @{ CPMAXCORES = [int]$sender.Tag; CPMINCORES = [int]$sender.Tag }
-    }
+    $text = if ($v -eq 25) { '1 из 4 (ноутбук почти повиснет)' } else { '{0} из 4' -f ($v / 25) }
+    $cores += Add-Item $coreMenu.DropDownItems $text $v { param($sender, $e) Set-Cores ([int]$sender.Tag) }
 }
+$cores[3].ForeColor = [Drawing.Color]::Red
 [void](Add-Item $cpuMenu.DropDownItems 'Лимит мощности PL1 / PL2...' $null { Show-Power })
 $cpuMenu.add_DropDownOpening({
     try {
@@ -629,9 +670,12 @@ $cpuMenu.add_DropDownOpening({
 })
 
 # ---- кулер
-$fanMenu = Add-Item $menu.Items 'Охлаждение (эксперимент)' $null $null
+$fanMenu = Add-Item $menu.Items 'Охлаждение' $null $null
 $fans = @()
-function Set-Fan([int]$mode, [int]$value) { $engine.FanValue = $value; $engine.FanMode = $mode }
+function Set-Fan([int]$mode, [int]$value) {
+    $engine.FanValue = $value; $engine.FanMode = $mode
+    $st.FanMode = $mode; $st.FanValue = $value; Save-Settings
+}
 foreach ($p in @(
         @('0 0', 'Авто (управляет прошивка)'),
         @('2 35', 'Тише: не выше 35 % (до 75 °C)'),
@@ -644,24 +688,38 @@ foreach ($p in @(
         Set-Fan ([int]$x[0]) ([int]$x[1])
     }
 }
-[void](Add-Item $fanMenu.DropDownItems 'Свои постоянные обороты...' $null {
-    $value = Ask-Number 'Обороты кулера, % (выше 75 °C всё равно будет максимум)' 30 72 '45'
+$fanPercent = Add-Item $fanMenu.DropDownItems 'Свои обороты в %...' $null {
+    $value = Ask-Number 'Обороты кулера, % (от 75 °C всё равно будет максимум)' 30 72 '45'
     if ($null -ne $value) { Set-Fan 3 $value }
-})
-$fanInfo = Add-Item $fanMenu.DropDownItems '' $null $null
+}
+$fanRpm = Add-Item $fanMenu.DropDownItems 'Свои обороты в об/мин...' $null {
+    $now = if ($engine.FanRpm -ge 1000) { [string]$engine.FanRpm } else { '3000' }
+    $value = Ask-Number 'Держать обороты, об/мин (в пределах 30-72 % мощности кулера)' 1000 8000 $now
+    if ($null -ne $value) { Set-Fan 4 $value }
+}
+$fanInfo = Add-Item $fanMenu.DropDownItems '-' $null $null
 $fanInfo.Enabled = $false
 $fanMenu.add_DropDownOpening({
     $now = if ($engine.FanMode) { "$($engine.FanMode) $($engine.FanValue)" } else { '0 0' }
-    foreach ($i in $fans) { $i.Checked = [string]$i.Tag -eq $now }
+    $preset = $false
+    foreach ($i in $fans) { $i.Checked = [string]$i.Tag -eq $now; if ($i.Checked) { $preset = $true } }
+    $fanPercent.Checked = -not $preset -and $engine.FanMode -eq 3
+    $fanPercent.Text = if ($fanPercent.Checked) { "Свои обороты: $($engine.FanValue) %" } else { 'Свои обороты в %...' }
+    $fanRpm.Checked = $engine.FanMode -eq 4
+    $fanRpm.Text = if ($fanRpm.Checked) { "Свои обороты: $($engine.FanValue) об/мин" } else { 'Свои обороты в об/мин...' }
     $fanInfo.Text = "Сейчас: $($engine.FanRpm) об/мин, $($engine.FanPercent) %, $($engine.TempCpu) °C"
 })
 
 # ---- экран
 $screenMenu = Add-Item $menu.Items 'Экран' $null $null
+$hzSplit = Add-Item $screenMenu.DropDownItems 'Разные Гц: батарея / сеть (экран мигнёт)' $null {
+    $st.HzSplit = -not $st.HzSplit; Save-Settings; $script:lastPlugged = $null
+}
+$hzOneMenu = Add-Item $screenMenu.DropDownItems 'Частота обновления' $null $null
 $hzDcMenu = Add-Item $screenMenu.DropDownItems 'Частота от батареи' $null $null
 $hzAcMenu = Add-Item $screenMenu.DropDownItems 'Частота от сети' $null $null
 $hzItems = @()
-foreach ($pair in @(@($hzDcMenu, 'HzDc'), @($hzAcMenu, 'HzAc'))) {
+foreach ($pair in @(@($hzOneMenu, 'HzOne'), @($hzDcMenu, 'HzDc'), @($hzAcMenu, 'HzAc'))) {
     foreach ($hz in @(0) + @([MbScreen]::Rates())) {
         $text = if ($hz) { "$hz Гц" } else { 'Не менять' }
         $hzItems += Add-Item $pair[0].DropDownItems $text @($pair[1], $hz) {
@@ -677,20 +735,141 @@ foreach ($v in 0, 30, 40, 50, 60, 80) {
     $brights += Add-Item $brightMenu.DropDownItems $text $v { param($sender, $e) $st.BrightDc = [int]$sender.Tag; Save-Settings }
 }
 $screenMenu.add_DropDownOpening({
+    $hzSplit.Checked = [bool]$st.HzSplit
+    $hzOneMenu.Visible = -not $st.HzSplit
+    $hzDcMenu.Visible = [bool]$st.HzSplit
+    $hzAcMenu.Visible = [bool]$st.HzSplit
     foreach ($i in $hzItems) { $i.Checked = [int]$st[$i.Tag[0]] -eq [int]$i.Tag[1] }
     foreach ($i in $brights) { $i.Checked = [int]$st.BrightDc -eq [int]$i.Tag }
 })
 [void]$menu.Items.Add('-')
 
-$hudItem = Add-Item $menu.Items 'Мини-оверлей поверх окон' $null { $st.Hud = -not $st.Hud; Save-Settings; Show-Hud }
+# датчики, которые можно вывести в оверлей и на графики
+$sensors = @(
+    @{ Key = 'temp'; Name = 'Температура процессора, °C'; Field = 'Temp'; Max = 100; Color = 'Tomato' },
+    @{ Key = 'power'; Name = 'Мощность процессора, Вт'; Field = 'Watts'; Max = 30; Color = 'Gold' },
+    @{ Key = 'freq'; Name = 'Частота, ГГц'; Field = 'Ghz'; Max = 4; Color = 'Violet' },
+    @{ Key = 'load'; Name = 'Загрузка процессора, %'; Field = 'Load'; Max = 100; Color = 'Orange' },
+    @{ Key = 'rpm'; Name = 'Кулер, об/мин'; Field = 'Rpm'; Max = 8000; Color = 'DeepSkyBlue' },
+    @{ Key = 'fan'; Name = 'Кулер, %'; Field = 'Fan'; Max = 100; Color = 'SteelBlue' },
+    @{ Key = 'battery'; Name = 'Заряд, %'; Field = 'Battery'; Max = 100; Color = 'LightGreen' },
+    @{ Key = 'volt'; Name = 'Напряжение батареи, В'; Field = 'Volt'; Max = 9; Color = 'Khaki' },
+    @{ Key = 'board'; Name = 'Датчик у зарядки, °C'; Field = 'Board'; Max = 100; Color = 'Salmon' })
+function Test-Field([string]$list, [string]$key) { @(([string]$st[$list]).Split(',')) -contains $key }
+function Switch-Field([string]$list, [string]$key) {
+    $have = @(([string]$st[$list]).Split(',') | Where-Object { $_ })
+    $have = if ($have -contains $key) { @($have | Where-Object { $_ -ne $key }) } else { $have + $key }
+    $st[$list] = $have -join ','
+    Save-Settings
+}
+$hudMenu = Add-Item $menu.Items 'Мини-оверлей' $null $null
+$hudItem = Add-Item $hudMenu.DropDownItems 'Показывать поверх окон' $null { $st.Hud = -not $st.Hud; Save-Settings; Show-Hud }
+[void]$hudMenu.DropDownItems.Add('-')
+$hudChecks = @()
+foreach ($x in $sensors) {
+    if ($x.Key -eq 'fan') { continue }
+    $text = if ($x.Key -eq 'rpm') { 'Кулер' } else { $x.Name -replace ',.*$', '' }
+    $hudChecks += Add-Item $hudMenu.DropDownItems $text $x.Key {
+        param($sender, $e)
+        Switch-Field 'HudFields' ([string]$sender.Tag)
+        $sender.Checked = Test-Field 'HudFields' ([string]$sender.Tag)
+        Update-Hud
+    }
+}
+# меню не закрывается после каждой галочки
+$hudMenu.DropDown.add_Closing({ param($sender, $e) if ($e.CloseReason -eq 'ItemClicked') { $e.Cancel = $true } })
+$hudMenu.add_DropDownOpening({
+    $hudItem.Checked = [bool]$st.Hud
+    foreach ($i in $hudChecks) { $i.Checked = Test-Field 'HudFields' ([string]$i.Tag) }
+})
 [void](Add-Item $menu.Items 'Графики и статистика...' $null { Show-Stats })
 [void](Add-Item $menu.Items 'Батарея и тест автономности...' $null { Show-Battery })
 $styleMenu = Add-Item $menu.Items 'Вид значка' $null $null
 $styles = @()
-foreach ($p in @(@('digits', 'А: цифры'), @('bar', 'Б: цифры и полоска'), @('ring', 'В: кольцо'), @('box', 'Квадрат с заливкой'))) {
+foreach ($p in @(@('digits', 'А: цифры'), @('bar', 'Б: цифры и полоска'), @('ring', 'В: кольцо'))) {
     $styles += Add-Item $styleMenu.DropDownItems $p[1] $p[0] {
         param($sender, $e) $st.Icon = [string]$sender.Tag; Save-Settings; $script:shown = ''; Update-Icon
     }
+}
+# ---- профили
+function Get-Snapshot([string]$name) {
+    $p = [ordered]@{ Name = $name; Limit = $engine.Limit; Start = $engine.Start_
+        Max = Get-Setting 'PROCTHROTTLEMAX'; Min = Get-Setting 'PROCTHROTTLEMIN'; MHz = Get-Setting 'PROCFREQMAX'
+        Boost = Get-Setting 'PERFBOOSTMODE'; Epp = Get-Setting 'PERFEPP'; Cores = Get-Setting 'CPMAXCORES'
+        Overlay = [MbEngine]::GetOverlay(); FanMode = $engine.FanMode; FanValue = $engine.FanValue }
+    foreach ($k in 'Pl1', 'Pl2', 'HzSplit', 'HzOne', 'HzAc', 'HzDc', 'BrightDc') { $p[$k] = $st[$k] }
+    [pscustomobject]$p
+}
+function Use-Profile($p) {
+    Set-Limit ([int]$p.Limit)
+    $engine.Start_ = [int]$p.Start
+    $values = @{}
+    foreach ($pair in @(@('PROCTHROTTLEMAX', 'Max'), @('PROCTHROTTLEMIN', 'Min'), @('PROCFREQMAX', 'MHz'), @('PERFBOOSTMODE', 'Boost'), @('PERFEPP', 'Epp'))) {
+        if ([int]$p.($pair[1]) -ge 0) { $values[$pair[0]] = [int]$p.($pair[1]) }
+    }
+    Set-Cpu $values
+    if ($p.Overlay) { [void][MbEngine]::SetOverlay($p.Overlay) }
+    if ([int]$p.Cores -gt 0) { Set-Cores ([int]$p.Cores) }
+    Set-Fan ([int]$p.FanMode) ([int]$p.FanValue)
+    foreach ($k in 'Pl1', 'Pl2', 'HzSplit', 'HzOne', 'HzAc', 'HzDc', 'BrightDc') { $st[$k] = $p.$k }
+    if ($cpu -and [double]$p.Pl1 -gt 0) {
+        try { $cpu.SetLimits($p.Pl1, $p.Pl2) } catch { $engine.Log($_.Exception.Message) }
+    }
+    $script:lastPlugged = $null
+    Save-Settings
+    $icon.ShowBalloonTip(5000, 'MiniBook', "Профиль «$($p.Name)» применён.", 'Info')
+}
+function Find-Profile([string]$name) { @($st.Profiles) | Where-Object { $_.Name -eq $name } | Select-Object -First 1 }
+function Set-Profile([string]$old, $new) {
+    # заменить профиль с именем $old на $new ($null = удалить)
+    $st.Profiles = @(@($st.Profiles) | ForEach-Object { if ($_.Name -eq $old) { $new } else { $_ } } | Where-Object { $_ })
+    Save-Settings
+}
+function Ask-Name([string]$now) {
+    $name = ([Microsoft.VisualBasic.Interaction]::InputBox('Название профиля:', 'MiniBook', $now)).Trim()
+    if (-not $name) { return $null }
+    if ($name -ne $now -and (Find-Profile $name)) {
+        [void][Windows.Forms.MessageBox]::Show('Такой профиль уже есть.', 'MiniBook'); return $null
+    }
+    $name
+}
+$profileMenu = Add-Item $menu.Items 'Профили' $null $null
+[void]$profileMenu.DropDownItems.Add('...')
+$profileMenu.add_DropDownOpening({
+    $profileMenu.DropDownItems.Clear()
+    foreach ($p in @($st.Profiles)) {
+        [void](Add-Item $profileMenu.DropDownItems $p.Name $p.Name { param($sender, $e) Use-Profile (Find-Profile $sender.Tag) })
+    }
+    if (@($st.Profiles).Count) { [void]$profileMenu.DropDownItems.Add('-') }
+    [void](Add-Item $profileMenu.DropDownItems 'Сохранить текущие настройки...' $null {
+        $name = Ask-Name ''
+        if ($name) { $st.Profiles = @($st.Profiles) + (Get-Snapshot $name); Save-Settings }
+    })
+    if (-not @($st.Profiles).Count) { return }
+    $write = Add-Item $profileMenu.DropDownItems 'Перезаписать текущими настройками' $null $null
+    $rename = Add-Item $profileMenu.DropDownItems 'Переименовать' $null $null
+    $delete = Add-Item $profileMenu.DropDownItems 'Удалить' $null $null
+    foreach ($p in @($st.Profiles)) {
+        [void](Add-Item $write.DropDownItems $p.Name $p.Name { param($sender, $e)
+            Set-Profile $sender.Tag (Get-Snapshot $sender.Tag)
+        })
+        [void](Add-Item $rename.DropDownItems $p.Name $p.Name { param($sender, $e)
+            $name = Ask-Name $sender.Tag
+            if ($name) { $copy = Find-Profile $sender.Tag; $copy.Name = $name; Save-Settings }
+        })
+        [void](Add-Item $delete.DropDownItems $p.Name $p.Name { param($sender, $e)
+            if ([Windows.Forms.MessageBox]::Show("Удалить профиль «$($sender.Tag)»?", 'MiniBook', 'YesNo', 'Question') -eq 'Yes') {
+                Set-Profile $sender.Tag $null
+            }
+        })
+    }
+})
+[void]$menu.Items.Add('-')
+$autoItem = Add-Item $menu.Items 'Запускать при входе в Windows' $null {
+    try {
+        if (Test-Autostart) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+        else { Register-Autostart }
+    } catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MiniBook') }
 }
 [void](Add-Item $menu.Items 'Открыть лог' $null { Start-Process notepad.exe $engine.LogFile })
 [void]$menu.Items.Add('-')
@@ -699,7 +878,8 @@ $icon.ContextMenuStrip = $menu
 
 # Галочки обновляются при открытии меню
 $menu.add_Opening({
-    $hudItem.Checked = [bool]$st.Hud
+    $autoItem.Checked = Test-Autostart
+    $stayItem.Checked = [bool]$st.StayAwake
     foreach ($i in $styles) { $i.Checked = $i.Tag -eq $st.Icon }
     foreach ($i in $starts) { $i.Checked = $engine.Start_ -eq [int]$i.Tag }
     $calibItem.Text = if ($st.Calib) { "Калибровка: шаг $($st.Calib) из 3 (отменить)" } else { 'Калибровка батареи...' }
@@ -764,7 +944,6 @@ function Stop-RuntimeTest([string]$why) {
     if (-not $script:test) { return }
     $t = $script:test
     $script:test = $null
-    [MbEngine]::KeepAwake($false)
     $minutes = ($t.Last - $t.Start).TotalMinutes
     $used = $t.From - $t.To
     if ($used -ge 10) {
@@ -805,7 +984,6 @@ function Show-Battery {
         elseif ($engine.Plugged) { [void][Windows.Forms.MessageBox]::Show('Сначала отключите зарядку.', 'MiniBook') }
         else {
             $script:test = @{ Start = Get-Date; Last = Get-Date; From = $engine.Real; To = $engine.Real }
-            [MbEngine]::KeepAwake($true)
         }
     })
     $f.Controls.Add($label)
@@ -825,16 +1003,6 @@ function Update-Window {
 # ---- рисование значка
 $script:shown = ''
 $script:handle = [IntPtr]::Zero
-function New-RoundRect([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
-    $d = [Math]::Max(1, 2 * $r)
-    $path = New-Object Drawing.Drawing2D.GraphicsPath
-    $path.AddArc($x, $y, $d, $d, 180, 90)
-    $path.AddArc($x + $w - $d, $y, $d, $d, 270, 90)
-    $path.AddArc($x + $w - $d, $y + $h - $d, $d, $d, 0, 90)
-    $path.AddArc($x, $y + $h - $d, $d, $d, 90, 90)
-    $path.CloseFigure()
-    $path
-}
 function Update-Icon {
     $state = if ($engine.Error) { 'ошибка, смотрите лог' }
         elseif ($engine.Real -lt 1) { 'EC сообщает 0 %, проверьте' }
@@ -879,27 +1047,13 @@ function Update-Icon {
             $g.FillRectangle($track, 0, $n - $h, $n, $h)
             $g.FillRectangle($brush, 0, $n - $h, [int][Math]::Round($n * $value / 100), $h)
         }
-        'box' {
-            $line = [Math]::Max(1, [int][Math]::Floor($n / 16))
-            $outer = New-RoundRect 0 0 $n $n ($n * 0.22)
-            $gap = New-RoundRect $line $line ($n - 2 * $line) ($n - 2 * $line) ($n * 0.22 - $line)
-            $fill = New-RoundRect (2 * $line) (2 * $line) ($n - 4 * $line) ($n - 4 * $line) ($n * 0.22 - 2 * $line)
-            $g.FillPath($white, $outer)
-            $g.CompositingMode = 'SourceCopy'
-            $g.FillPath([Drawing.Brushes]::Transparent, $gap)
-            $g.CompositingMode = 'SourceOver'
-            $back = if ($color -eq $ink) { [Drawing.Color]::DimGray } else { $color }
-            $g.FillPath((New-Object Drawing.SolidBrush $back), $fill)
-            Add-Digits $g ([Drawing.Brushes]::White) $value ($n / 2) ($n / 2) ($n - 5 * $line) ($n * 0.52)
-            $outer.Dispose(); $gap.Dispose(); $fill.Dispose()
-        }
         default {
-            $w = [Math]::Max(2.0, $n * 0.11)
+            $w = [Math]::Max(1.6, $n * 0.085)
             $pen = New-Object Drawing.Pen $track, $w
             $g.DrawEllipse($pen, [float]($w / 2), [float]($w / 2), [float]($n - $w), [float]($n - $w))
             $arc = New-Object Drawing.Pen $color, $w
             if ($value -gt 0) { $g.DrawArc($arc, [float]($w / 2), [float]($w / 2), [float]($n - $w), [float]($n - $w), [float]-90, [float](3.6 * $value)) }
-            Add-Digits $g $white $value ($n / 2) ($n / 2) ($n - 2.6 * $w) ($n * 0.48)
+            Add-Digits $g $white $value ($n / 2) ($n / 2) ($n * 0.56) ($n * 0.42)
             $pen.Dispose(); $arc.Dispose()
         }
     }
@@ -930,7 +1084,9 @@ function Add-Digits($g, $brush, [int]$value, [float]$cx, [float]$cy, [float]$max
 # ---- датчики и история
 $script:history30 = New-Object System.Collections.ArrayList
 $script:sample = $null
-$script:ghz = 0.0
+$script:ghz = $null
+$script:load = $null
+$script:lastTick = Get-Date
 $script:tickNo = 0
 $script:lastPlugged = $null
 function Step-Sensors {
@@ -941,21 +1097,32 @@ function Step-Sensors {
     if ($script:tickNo % 2 -eq 0 -and ($script:hud -or $script:stats)) {
         try {
             $p = Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'"
-            $script:ghz = $p.ProcessorFrequency * $p.PercentProcessorPerformance / 100000
+            $script:ghz = [Math]::Round($p.ProcessorFrequency * $p.PercentProcessorPerformance / 100000, 2)
+            $script:load = [int]$p.PercentProcessorTime
         } catch { }
     }
+    if (-not ($script:hud -or $script:stats)) { $script:ghz = $null; $script:load = $null }
     $script:sample = [pscustomobject]@{ Time = Get-Date; Temp = $temp; Watts = [Math]::Round($watts, 1)
         Rpm = $engine.FanRpm; Fan = $engine.FanPercent; Battery = $engine.Real; Volt = $engine.Millivolts / 1000
-        Board = $engine.TempBoard; Plugged = $engine.Plugged }
+        Board = $engine.TempBoard; Ghz = $script:ghz; Load = $script:load; Plugged = $engine.Plugged }
     [void]$script:history30.Add($script:sample)
     while ($script:history30.Count -gt 1800) { $script:history30.RemoveAt(0) }
 }
 
 # ---- экран, лимиты мощности, калибровка
 function Step-Settings {
+    # долгий разрыв между тиками значит, что ноутбук спал
+    if (((Get-Date) - $script:lastTick).TotalSeconds -gt 30) {
+        $engine.Log('Вышли из сна: проверяю настройки')
+        $script:lastPlugged = $null
+        $script:history30.Clear()
+    }
+    $script:lastTick = Get-Date
+    if ($script:test) { [MbEngine]::Awake($true, $true) }
+    else { [MbEngine]::Awake($false, [bool]($st.StayAwake -and $engine.Plugged -and $engine.Limit -and -not $engine.FullOnce)) }
     if ($engine.Real -ge 0 -and $script:lastPlugged -ne $engine.Plugged) {
         $script:lastPlugged = $engine.Plugged
-        $hz = [int]$(if ($engine.Plugged) { $st.HzAc } else { $st.HzDc })
+        $hz = [int]$(if (-not $st.HzSplit) { $st.HzOne } elseif ($engine.Plugged) { $st.HzAc } else { $st.HzDc })
         if ($hz -gt 0 -and -not [MbScreen]::Set($hz)) { $engine.Log("Не удалось включить $hz Гц") }
     }
     if ($script:tickNo % 5 -eq 0 -and [int]$st.BrightDc -gt 0 -and -not $engine.Plugged) {
@@ -1041,11 +1208,17 @@ function Show-Hud {
 function Update-Hud {
     if (-not $script:hud -or $script:hud.IsDisposed -or -not $script:sample) { return }
     $s = $script:sample
-    $w = if ($s.Watts -ge 0) { '{0,5:N1} Вт' -f $s.Watts } else { '  -- Вт' }
-    $script:hudLabel.Text = ('CPU  {0,3} °C  {1}' -f $s.Temp, $w) + "`r`n" +
-        ('     {0,5:N2} ГГц' -f $script:ghz) + "`r`n" +
-        ('Кулер {0,4} об/мин {1} %' -f $s.Rpm, $s.Fan) + "`r`n" +
-        ('АКБ  {0,3} %  {1:N2} В' -f $s.Battery, $s.Volt)
+    $lines = @()
+    if (Test-Field 'HudFields' 'temp') { $lines += 'CPU     {0} °C' -f $s.Temp }
+    if (Test-Field 'HudFields' 'power') { $lines += 'Мощн.   {0}' -f $(if ($s.Watts -ge 0) { '{0:N1} Вт' -f $s.Watts } else { '-- Вт' }) }
+    if (Test-Field 'HudFields' 'freq') { $lines += 'Частота {0:N2} ГГц' -f $s.Ghz }
+    if (Test-Field 'HudFields' 'load') { $lines += 'Загр.   {0} %' -f $s.Load }
+    if (Test-Field 'HudFields' 'rpm') { $lines += 'Кулер   {0} об/мин {1} %' -f $s.Rpm, $s.Fan }
+    if (Test-Field 'HudFields' 'battery') { $lines += 'Заряд   {0} %' -f $s.Battery }
+    if (Test-Field 'HudFields' 'volt') { $lines += 'АКБ     {0:N2} В' -f $s.Volt }
+    if (Test-Field 'HudFields' 'board') { $lines += 'Плата   {0} °C' -f $s.Board }
+    if (-not $lines) { $lines = @('Ничего не выбрано') }
+    $script:hudLabel.Text = $lines -join "`r`n"
 }
 
 # ---- окно графиков
@@ -1062,23 +1235,25 @@ function Get-DrainText {
     if ($hours -lt (1 / 12) -or $used -lt 2) { return 'Расход батареи: считаю, нужно хотя бы 5 минут и 2 %.' }
     'Расход всего ноутбука: {0:N1} %/ч, примерно {1:N1} Вт (оценка по паспортным 28,9 Вт·ч)' -f ($used / $hours), ($used / 100 * 28.9 / $hours)
 }
-function Draw-Chart($g, [string]$title, [string]$field, $color, [float]$top, [float]$width, [float]$height, [float]$max) {
+function Draw-Chart($g, $x, [float]$top, [float]$width, [float]$height) {
     $font = $script:stats.Font
     $grid = New-Object Drawing.Pen ([Drawing.Color]::FromArgb(70, 70, 75)), 1
     $g.DrawRectangle($grid, [float]8, [float]($top + 20), [float]($width - 16), [float]($height - 26))
     $count = $script:history30.Count
-    $last = if ($count) { $script:history30[$count - 1].$field } else { 0 }
-    $g.DrawString("$title`: $last   (шкала 0-$max)", $font, [Drawing.Brushes]::White, [float]8, $top)
-    if ($count -gt 1) {
-        $from = [Math]::Max(0, $count - 600)
-        $points = New-Object 'System.Collections.Generic.List[System.Drawing.PointF]'
-        for ($i = $from; $i -lt $count; $i++) {
-            $v = [Math]::Max(0, [Math]::Min($max, [double]$script:history30[$i].$field))
-            $x = 8 + ($width - 16) * ($i - $from) / [Math]::Max(1, $count - $from - 1)
-            $y = $top + $height - 6 - ($height - 26) * $v / $max
-            $points.Add((New-Object Drawing.PointF ([float]$x), ([float]$y)))
-        }
-        $pen = New-Object Drawing.Pen $color, 2
+    $last = if ($count) { $script:history30[$count - 1].($x.Field) } else { '' }
+    $g.DrawString("$($x.Name): $last   (шкала 0-$($x.Max))", $font, [Drawing.Brushes]::White, [float]8, $top)
+    $from = [Math]::Max(0, $count - 600)
+    $points = New-Object 'System.Collections.Generic.List[System.Drawing.PointF]'
+    for ($i = $from; $i -lt $count; $i++) {
+        $raw = $script:history30[$i].($x.Field)
+        if ($null -eq $raw) { continue }
+        $v = [Math]::Max(0, [Math]::Min($x.Max, [double]$raw))
+        $px = 8 + ($width - 16) * ($i - $from) / [Math]::Max(1, $count - $from - 1)
+        $py = $top + $height - 6 - ($height - 26) * $v / $x.Max
+        $points.Add((New-Object Drawing.PointF ([float]$px), ([float]$py)))
+    }
+    if ($points.Count -gt 1) {
+        $pen = New-Object Drawing.Pen ([Drawing.Color]::FromName($x.Color)), 2
         $g.DrawLines($pen, $points.ToArray())
         $pen.Dispose()
     }
@@ -1091,7 +1266,8 @@ function Show-Stats {
     $f.Text = 'MiniBook: графики за 10 минут'
     $f.Font = New-Object Drawing.Font 'Segoe UI', 9
     $f.AutoScaleMode = 'None'
-    $f.ClientSize = New-Object Drawing.Size ([int](480 * $scale)), ([int](480 * $scale))
+    $area = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $f.ClientSize = New-Object Drawing.Size ([int](500 * $scale)), ([int][Math]::Min(600 * $scale, $area.Height - 60))
     $f.StartPosition = 'CenterScreen'
     $f.BackColor = [Drawing.Color]::FromArgb(25, 25, 28)
     $f.ForeColor = [Drawing.Color]::White
@@ -1101,16 +1277,26 @@ function Show-Stats {
         $g = $e.Graphics
         $g.SmoothingMode = 'AntiAlias'
         $w = $sender.ClientSize.Width
-        $h = ($sender.ClientSize.Height - 60) / 4
-        Draw-Chart $g 'Температура процессора, °C' 'Temp' ([Drawing.Color]::Tomato) 0 $w $h 100
-        Draw-Chart $g 'Мощность процессора, Вт' 'Watts' ([Drawing.Color]::Gold) $h $w $h 30
-        Draw-Chart $g 'Кулер, об/мин' 'Rpm' ([Drawing.Color]::DeepSkyBlue) (2 * $h) $w $h 8000
-        Draw-Chart $g 'Заряд, %' 'Battery' ([Drawing.Color]::LightGreen) (3 * $h) $w $h 100
-        $note = Get-DrainText
-        if ($script:sample) { $note += "`r`nДатчик у зарядки: $($script:sample.Board) °C. Износ и температуру самой батареи прошивка не отдаёт." }
-        $g.DrawString($note, $sender.FindForm().Font, [Drawing.Brushes]::Silver,
-            (New-Object Drawing.RectangleF ([float]8), ([float](4 * $h + 4)), ([float]($w - 16)), ([float]56)))
+        $shown = @($sensors | Where-Object { Test-Field 'ChartFields' $_.Key })
+        $noteHeight = 70
+        $h = ($sender.ClientSize.Height - $noteHeight) / [Math]::Max(1, $shown.Count)
+        $top = 0
+        foreach ($x in $shown) { Draw-Chart $g $x $top $w $h; $top += $h }
+        $g.DrawString((Get-DrainText), $script:stats.Font, [Drawing.Brushes]::Silver,
+            (New-Object Drawing.RectangleF ([float]8), ([float]($sender.ClientSize.Height - $noteHeight + 4)), ([float]($w - 16)), ([float]$noteHeight)))
     })
+    $pick = New-Object Windows.Forms.FlowLayoutPanel
+    $pick.Dock = 'Top'
+    $pick.AutoSize = $true
+    foreach ($x in $sensors) {
+        $box = New-Object Windows.Forms.CheckBox
+        $box.Text = $x.Name -replace ',', ''
+        $box.Tag = $x.Key
+        $box.AutoSize = $true
+        $box.Checked = Test-Field 'ChartFields' $x.Key
+        $box.add_CheckedChanged({ param($sender, $e) Switch-Field 'ChartFields' ([string]$sender.Tag); $script:canvas.Invalidate() })
+        $pick.Controls.Add($box)
+    }
     $save = New-Object Windows.Forms.Button
     $save.Dock = 'Bottom'
     $save.Height = [int](34 * $scale)
@@ -1123,6 +1309,7 @@ function Show-Stats {
         $icon.ShowBalloonTip(5000, 'MiniBook', "Сохранено: $file", 'Info')
     })
     $f.Controls.Add($canvas)
+    $f.Controls.Add($pick)
     $f.Controls.Add($save)
     $f.add_FormClosed({ $script:stats = $null })
     $script:stats = $f
@@ -1145,7 +1332,7 @@ function Show-Power {
     $f.AutoScaleMode = 'None'
     $f.StartPosition = 'CenterScreen'
     $f.FormBorderStyle = 'FixedDialog'
-    $f.ClientSize = New-Object Drawing.Size ([int](400 * $scale)), ([int](330 * $scale))
+    $f.ClientSize = New-Object Drawing.Size ([int](400 * $scale)), ([int](370 * $scale))
     $y = 8
     $script:bars = @(); $script:caps = @()
     foreach ($row in @(@('PL1, долгий лимит', 4, 25, $now1), @('PL2, короткий всплеск', 4, 30, $now2))) {
@@ -1165,15 +1352,15 @@ function Show-Power {
         $y += 76
     }
     $info = New-Object Windows.Forms.Label
-    $info.SetBounds([int](12 * $scale), [int](164 * $scale), [int](376 * $scale), [int](80 * $scale))
+    $info.SetBounds([int](12 * $scale), [int](164 * $scale), [int](376 * $scale), [int](120 * $scale))
     $info.Text = ('Сейчас в процессоре: {0:N0} / {1:N0} Вт.' -f $now1, $now2)
     if ($locked) { $info.Text += ' Регистр ЗАБЛОКИРОВАН до перезагрузки.' }
     if (Get-Process ThrottleStop -ErrorAction SilentlyContinue) { $info.Text += ' Запущен ThrottleStop: закройте его или снимите управление PL1/PL2 в окне TPL, иначе они будут спорить.' }
-    else { $info.Text += ' ThrottleStop для этого не нужен. Значения выше заводских прошивка может всё равно ограничить.' }
+    $info.Text += ' Действует меньший из этого и динамического лимита (виден в HWiNFO). Динамический значок менять не может: снизить мощность можно, поднять выше него нельзя.'
     $f.Controls.Add($info)
     $apply = New-Object Windows.Forms.Button
     $apply.Text = 'Применить и запомнить'
-    $apply.SetBounds([int](12 * $scale), [int](250 * $scale), [int](376 * $scale), [int](32 * $scale))
+    $apply.SetBounds([int](12 * $scale), [int](290 * $scale), [int](376 * $scale), [int](32 * $scale))
     $apply.add_Click({
         try {
             $p1 = $script:bars[0].Value; $p2 = [Math]::Max($p1, $script:bars[1].Value)
@@ -1185,7 +1372,7 @@ function Show-Power {
     })
     $reset = New-Object Windows.Forms.Button
     $reset.Text = 'Не управлять (вернуть как было при запуске)'
-    $reset.SetBounds([int](12 * $scale), [int](288 * $scale), [int](376 * $scale), [int](32 * $scale))
+    $reset.SetBounds([int](12 * $scale), [int](328 * $scale), [int](376 * $scale), [int](32 * $scale))
     $reset.add_Click({
         $st.Pl1 = 0; $st.Pl2 = 0; Save-Settings
         try { $cpu.SetLimits($script:stock[0], $script:stock[1]) }
@@ -1217,6 +1404,9 @@ try {
     Update-Icon
     $timer.Start()
     Show-Hud
+    if (-not (Test-Autostart)) {
+        $icon.ShowBalloonTip(7000, 'MiniBook', 'Автозапуск выключен. Включить: меню значка, «Запускать при входе в Windows».', 'Info')
+    }
     Write-Host 'Работает, значок в трее. Это окно не закрывайте (или установите автозапуск: -Install).'
     [Windows.Forms.Application]::Run()
 } finally {
