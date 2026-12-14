@@ -76,7 +76,7 @@
 Эти разделы и пункты могут сделать ноутбук незапускаемым или нестабильным:
 - **Firmware Configuration** (`2F7`) = Test. Значение необычное, но оно заводское. Не меняйте.
 - **Всё в VR Settings** (IccMax, Loadline, TDC) — питание процессора.
-- **BCLK**, **CPU Flex Ratio Override**, **Overclocking Lock**, **Voltage Offset / Override**. Андервольт из Windows на N150 не поддерживается (HWiNFO: «Смещение напряжения — Не поддерживается»). По справке BIOS к `UnderVolt Protection` андервольт из самого BIOS может быть разрешён (OverClocking Feature `286B`, Cluster 0 Voltage Offset `3B2`, Offset Prefix `3B3`), но мы это не проверяли. Неудачное значение может не дать ноутбуку загрузиться.
+- **BCLK**, **CPU Flex Ratio Override**, **Voltage Offset / Override** в BIOS. Про андервольт из Windows см. [ниже](#андервольт).
 - **Memory Configuration**, кроме описанного в [шаге 7](07-memory-experiment.md): тайминги, каналы, ODT.
 - **Debug Settings**, **Intel Trusted Execution (TXT)**, **ME** (Management Engine).
 - **Secure Boot** и ключи, если не знаете точно, зачем.
