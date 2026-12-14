@@ -28,7 +28,8 @@ RW-Everything работает через свой драйвер `RwDrv.sys`. W
 4. Откроется таблица 16×16: строки — старшая цифра адреса (00, 10, … F0), столбцы — младшая (00 … 0F).
 5. Найдите строку **F0**, столбец **00**. Щёлкните по ячейке, введите `AA` и нажмите Enter.
 6. Проверьте, что в ячейке теперь `AA`.
-<img width="1920" height="1136" alt="RWEverything" src="https://github.com/user-attachments/assets/2e918538-85d6-499f-b235-44d69d73ec4d" />
+<img width="1920" height="1136" alt="изображение" src="https://github.com/user-attachments/assets/ac4bd814-7dd8-433e-a9d0-c7641ebbf641" />
+
 
 Для справки, что ещё видно в этой таблице (по [карте регистров fstanis](https://github.com/fstanis/chuwi-minibook/blob/main/docs/ec-registers.md)):
 
