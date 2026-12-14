@@ -194,6 +194,71 @@ public class MbEngine {
         finally { Unlock(); }
     }
 
+    // ---- разряд от сети: бит LEARN контроллера заряда BQ24715 (SMBus EC, канал B, адрес 0x09)
+    const int SmbSta = 0x1C11, SmbCtl = 0x1C12, SmbCmd = 0x1C13, SmbAdr = 0x1C14, SmbD0 = 0x1C15, SmbD1 = 0x1C16, SmbOn = 0x1C21;
+    const int Normal = 0x645E, Learn = 0x647E;    // регистр 0x12: обычное значение и с битом LEARN
+
+    public volatile bool AllowDischarge, Discharging;
+    System.Diagnostics.Stopwatch learnClock = System.Diagnostics.Stopwatch.StartNew();
+
+    void PutSmb(int addr, int val) {
+        if (addr != SmbSta && addr != SmbCtl && addr != SmbCmd && addr != SmbAdr && addr != SmbD0 && addr != SmbD1)
+            throw new Exception("Запрещённая запись");
+        Point(addr); Cfg(0x2F, val & 0xFF);
+    }
+    // ждём, пока EC не пользуется шиной
+    bool SmbIdle() {
+        System.Diagnostics.Stopwatch total = System.Diagnostics.Stopwatch.StartNew();
+        System.Diagnostics.Stopwatch calm = System.Diagnostics.Stopwatch.StartNew();
+        long last = -1;
+        while (total.ElapsedMilliseconds < 200) {
+            int sta = Read(SmbSta);
+            long now = sta | (Read(SmbAdr) << 8) | (Read(SmbCmd) << 16);
+            if (now != last || (sta & 1) != 0) { last = now; calm.Restart(); }
+            else if (calm.ElapsedMilliseconds >= 12) { if (sta != 0) PutSmb(SmbSta, 0xFE); return true; }
+        }
+        return false;
+    }
+    // value < 0: чтение слова, иначе запись. Возвращает прочитанное (или 0 после записи), -1 при неудаче
+    int Smb(int reg, int value) {
+        if ((Read(SmbOn) & 1) == 0) return -1;
+        Lock();
+        try {
+            if (!SmbIdle()) return -1;
+            int oldAdr = Read(SmbAdr), oldCmd = Read(SmbCmd), oldCtl = Read(SmbCtl), old0 = Read(SmbD0), old1 = Read(SmbD1);
+            PutSmb(SmbAdr, (0x09 << 1) | (value < 0 ? 1 : 0));
+            PutSmb(SmbCmd, reg);
+            if (value >= 0) { PutSmb(SmbD0, value & 0xFF); PutSmb(SmbD1, value >> 8); }
+            PutSmb(SmbCtl, 0x4C);
+            System.Diagnostics.Stopwatch t = System.Diagnostics.Stopwatch.StartNew();
+            int sta = 0;
+            while (t.ElapsedMilliseconds < 60) { sta = Read(SmbSta); if ((sta & 1) == 0 && (sta & 0x7E) != 0) break; }
+            int result = -1;
+            if ((sta & 1) == 0 && (sta & 0x02) != 0 && (sta & 0x7C) == 0)
+                result = value < 0 ? (Read(SmbD0) | (Read(SmbD1) << 8)) : 0;
+            else if ((sta & 1) != 0) { PutSmb(SmbCtl, 0x02); Thread.Sleep(2); PutSmb(SmbCtl, 0); }
+            PutSmb(SmbSta, 0xFE);
+            PutSmb(SmbD0, old0); PutSmb(SmbD1, old1); PutSmb(SmbAdr, oldAdr); PutSmb(SmbCmd, oldCmd); PutSmb(SmbCtl, oldCtl & 0xBD);
+            return result;
+        } finally { Unlock(); }
+    }
+    // EC снимает бит примерно раз в секунду, поэтому ставим его снова. Пишем только из известного состояния
+    void DischargeStep() {
+        if (learnClock.ElapsedMilliseconds < 300) return;
+        learnClock.Restart();
+        if (Smb(0x12, -1) == Normal) Smb(0x12, Learn);
+    }
+    void DischargeStop() {
+        Discharging = false;
+        for (int i = 0; i < 20; i++) {
+            int v = Smb(0x12, -1);
+            if (v == Normal) return;
+            if (v == Learn) Smb(0x12, Normal);
+            Thread.Sleep(100);
+        }
+        Log("Не удалось подтвердить снятие бита разряда; EC снимает его сам. Если разряд продолжается, выдерните кабель.");
+    }
+
     // Команды из меню
     public volatile int Limit = 80;       // 0 = без лимита
     public volatile bool FullOnce;        // один раз зарядить до 100 %
@@ -229,6 +294,7 @@ public class MbEngine {
     public void Stop() {
         stop = true;
         if (worker != null) worker.Join(8000);
+        try { if (Discharging) DischargeStop(); } catch (Exception e) { Log("Разряд: " + e.Message); }
         try { Release(); } catch (Exception e) { Log("Не удалось вернуть значения: " + e.Message); }
         try { FanRestore(); } catch (Exception e) { Log("Не удалось вернуть кулер: " + e.Message); }
         pawnio_close(h);
@@ -255,6 +321,7 @@ public class MbEngine {
                 // замер: идёт ли заряд, пока мы его держим
                 if (++ticks % 8 == 0) { samples++; if (Word(0x0584) != 0) leaks++; }
                 if (ticks % 8 == 4) FanApply();
+                if (Discharging) DischargeStep();
                 Thread.Sleep(4);
             }
         } finally { timeEndPeriod(2); }
@@ -279,6 +346,11 @@ public class MbEngine {
         DateTime fanReport = DateTime.MaxValue;
         bool fullSeenAc = false, lastZero = false;
         DateTime next = DateTime.MinValue;
+        int dischargeFrom = 0;
+        DateTime dischargeSince = DateTime.MinValue;
+        bool dischargeFailed = false;
+        try { if (Smb(0x12, -1) == Learn) { Log("Бит разряда остался с прошлого запуска, снимаю"); DischargeStop(); } }
+        catch (Exception e) { Log("Разряд: " + e.Message); }
         try { Release(); Log("Старт: " + State()); }   // на случай, если прошлый запуск прервали
         catch (Exception e) { Log("Ошибка при старте: " + e.Message); }
         while (!stop) {
@@ -307,6 +379,26 @@ public class MbEngine {
                 else if (from == 0 || from > limit - 5) { if (real <= limit - 5) Holding = false; }
                 else { if (real <= from) cycle = true; Holding = !cycle; }
 
+                // разряд от сети: начинаем при лимит+5 и выше, заканчиваем на лимит-5
+                if (!Plugged) dischargeFailed = false;
+                bool can = AllowDischarge && Plugged && limit > 0 && !dischargeFailed;
+                int floor = Math.Max(limit - 5, 25);
+                if (Discharging && (!can || real <= floor)) {
+                    DischargeStop();
+                    Log("Разряд закончен: " + State());
+                } else if (!Discharging && can && real >= limit + 5 && real > floor) {
+                    if (Smb(0xFF, -1) == 0x0010 && Smb(0x12, -1) == Normal) {
+                        Discharging = true; dischargeFrom = real; dischargeSince = DateTime.Now;
+                        Log("Разряд от сети до " + floor + " %: " + State());
+                    }
+                }
+                // если за 10 минут заряд не упал, значит не работает: прекращаем до отключения кабеля
+                if (Discharging && (DateTime.Now - dischargeSince).TotalMinutes >= 10) {
+                    if (real >= dischargeFrom - 1) { dischargeFailed = true; DischargeStop(); Log("Разряд не идёт, выключаю до переподключения кабеля"); }
+                    else { dischargeFrom = real; dischargeSince = DateTime.Now; }
+                }
+                if (Discharging) Holding = true;
+
                 if (FanMode != lastFan || FanValue != lastValue) { lastFan = FanMode; lastValue = FanValue; fanReport = DateTime.Now.AddSeconds(8); }
                 if (DateTime.Now >= fanReport) {
                     fanReport = lastFan == 0 ? DateTime.MaxValue : DateTime.Now.AddMinutes(5);
@@ -321,6 +413,7 @@ public class MbEngine {
                 Sense();
 
                 Hold(new int[] { 0x0493, 0x050F }, 1000);
+                if (Discharging) start = Read(0x0723);   // процент и должен меняться
 
                 // если "настоящий" процент поехал вслед за подменой, отпускаем и перечитываем
                 if (Math.Abs(Read(0x0723) - start) > 5) {
@@ -340,7 +433,7 @@ public class MbEngine {
                 Error = e.Message;
                 Holding = false; lastLimit = -1;
                 Log("Ошибка " + failures + ": " + e.Message);
-                try { Release(); FanRestore(); } catch (Exception) { }
+                try { if (Discharging) DischargeStop(); Release(); FanRestore(); } catch (Exception) { }
                 for (int i = 0; i < 100 && !stop; i++) Thread.Sleep(100);
             }
         }
@@ -542,7 +635,7 @@ try {
 $st = @{ Limit = 80; Start = 0; Icon = 'ring'; HzAc = 0; HzDc = 0; BrightDc = 0; Pl1 = 0; Pl2 = 0
     Hud = $false; HudX = 40; HudY = 40; Calib = 0; HzSplit = $false; HzOne = 0; StayAwake = $false
     FanMode = 0; FanValue = 50; HudFields = 'temp,power,freq,fan,battery'; ChartFields = 'temp,power,rpm,battery'
-    Profiles = @(); LidBefore = -1; Uv = 0; UvStart = $false }
+    Profiles = @(); LidBefore = -1; Discharge = $false; Uv = 0; UvStart = $false }
 if (Test-Path $cfg) {
     try {
         $json = Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -554,6 +647,7 @@ if ([int]$st.Limit -eq 0 -or ([int]$st.Limit -ge 30 -and [int]$st.Limit -le 99))
 $engine.Start_ = [int]$st.Start
 $engine.FanValue = [int]$st.FanValue
 $engine.FanMode = [int]$st.FanMode
+$engine.AllowDischarge = [bool]$st.Discharge
 if (@('digits', 'bar', 'ring') -notcontains $st.Icon) { $st.Icon = 'ring' }
 $st.Profiles = @($st.Profiles | Where-Object { $_ })
 
@@ -648,6 +742,9 @@ $stayItem = Add-Item $chargeMenu.DropDownItems 'От сети не засыпа�
     if ($st.StayAwake) {
         $icon.ShowBalloonTip(10000, 'MiniBook', 'На зарядке ноутбук не уснёт, и лимит будет действовать. Не убирайте его в сумку включённым.', 'Info')
     }
+}
+$dischargeItem = Add-Item $chargeMenu.DropDownItems 'Выше лимита: разряжать от сети' $null {
+    $st.Discharge = -not $st.Discharge; $engine.AllowDischarge = $st.Discharge; Save-Settings
 }
 $calibItem = Add-Item $chargeMenu.DropDownItems 'Калибровка батареи...' $null {
     if ($st.Calib) { $st.Calib = 0; $engine.FullOnce = $false; Save-Settings; return }
@@ -972,6 +1069,7 @@ $icon.ContextMenuStrip = $menu
 $menu.add_Opening({
     $autoItem.Checked = $script:autostart
     $stayItem.Checked = [bool]$st.StayAwake
+    $dischargeItem.Checked = [bool]$st.Discharge
     foreach ($i in $styles) { $i.Checked = $i.Tag -eq $st.Icon }
     foreach ($i in $starts) { $i.Checked = $engine.Start_ -eq [int]$i.Tag }
     $calibItem.Text = if ($st.Calib) { "Калибровка: шаг $($st.Calib) из 3 (отменить)" } else { 'Калибровка батареи...' }
@@ -1104,6 +1202,7 @@ function Update-Icon {
     $state = if ($engine.Error) { 'ошибка, смотрите лог' }
         elseif ($engine.Real -lt 1) { 'EC сообщает 0 %, проверьте' }
         elseif (-not $engine.Plugged) { 'от батареи' }
+        elseif ($engine.Discharging) { 'разряд до лимита' }
         elseif ($engine.Holding) { if ($engine.Limit -and $engine.Real -gt $engine.Limit + 1) { 'выше лимита, не заряжаю' } else { 'стоп заряда' } }
         elseif ($engine.Real -ge 100) { 'заряжен' }
         else { 'заряжается' }
@@ -1209,7 +1308,7 @@ function Step-Settings {
     if (((Get-Date) - $script:lastTick).TotalSeconds -gt 30) {
         $engine.Log('Вышли из сна: проверяю настройки')
         if ($engine.Limit -and -not $engine.FullOnce -and $engine.Real -gt $engine.Limit + 1) {
-            $icon.ShowBalloonTip(15000, 'MiniBook', "Во сне заряд поднялся до $($engine.Real) % (лимит $($engine.Limit) %). Чтобы опустить его, поработайте без кабеля.", 'Warning')
+            $icon.ShowBalloonTip(15000, 'MiniBook', "Во сне заряд поднялся до $($engine.Real) % (лимит $($engine.Limit) %). $(if ($st.Discharge) { 'Опускаю разрядом.' } else { 'Включите «Выше лимита: разряжать от сети».' })", 'Warning')
         }
         $script:lastPlugged = $null
         $script:history30.Clear()
