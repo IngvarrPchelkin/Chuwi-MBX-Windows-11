@@ -1539,7 +1539,10 @@ function Set-Undervolt([int]$mv) {
     if ([Math]::Abs($core - $mv) -gt 2) {
         Remove-Item $uvMarker -ErrorAction SilentlyContinue
         $script:uvActive = 0
-        throw "Процессор не принял значение (сейчас $core мВ). Андервольт закрыт прошивкой: см. шаг 3 документации."
+        $why = if ((Get-CimInstance Win32_ComputerSystem).HypervisorPresent) {
+            'Работает гипервизор Windows (изоляция ядра, WSL2, Hyper-V): он не пропускает изменение напряжения.'
+        } else { 'Гипервизор не работает, значит мешает прошивка или сам процессор.' }
+        throw "Процессор не принял значение (сейчас $core мВ). $why Подробнее: шаг 3 документации."
     }
     $script:uvActive = $mv
     $script:uvSince = if ($mv -lt 0) { Get-Date } else { $null }
