@@ -4,6 +4,7 @@
 #   .\tools\check-status.ps1
 # Скрипт только читает данные и ничего не меняет.
 
+# Параметров нет. Откатывать нечего: настройки только читаются.
 $ErrorActionPreference = 'SilentlyContinue'
 
 function Write-Section($title) {

@@ -23,6 +23,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
+// Доступ к EC и SMBus. Писать можно только в служебные регистры SMBus-контроллера EC (см. Writable).
 public class MbLearn {
     const string Dll = @"C:\Program Files\PawnIO\PawnIOLib.dll";
     [DllImport(Dll)] static extern int pawnio_open(out IntPtr h);
@@ -189,6 +190,7 @@ function Say([string]$t) {
     Add-Content $log $line -Encoding UTF8
 }
 
+# ---- проверки перед записью: тот же EC и BIOS, кабель, заряд не идёт, нужный контроллер ----
 $log = Join-Path $PSScriptRoot ('learn-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
 $ec = New-Object MbLearn
 $ec.Open([IO.File]::ReadAllBytes($Module))
@@ -219,6 +221,7 @@ try {
     $v0 = [int]($v0 / 10)
     Say "до пробы: $start %, $v0 мВ, регистр 0x12 = $('{0:X4}' -f $option)"
 
+    # ---- проба: ставим бит LEARN и переписываем его, пока EC снимает ----
     $touched = $true
     $ok = $ec.WriteOption($option -bor 0x20)
     Say "запись бита LEARN: $ok, читается $('{0:X4}' -f (Option))"
@@ -244,6 +247,7 @@ try {
     Say "итог: процент $start -> $p, напряжение $v0 -> $v мВ, бит переписывали $rewrites раз"
 } catch {
     Write-Host $_.Exception.Message -ForegroundColor Red
+# ---- откат выполняется всегда, в том числе после ошибки и Ctrl+C ----
 } finally {
     if ($touched) {
         $done = $false

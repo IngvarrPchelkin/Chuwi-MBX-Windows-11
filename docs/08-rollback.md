@@ -42,6 +42,8 @@ schtasks /delete /tn "ThrottleStop" /f
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook-tray.ps1 -Uninstall
 ```
+Перед этим выйдите из значка через меню. Полный порядок удаления: [шаг 11](11-install.md#удаление).
+
 EC после этого работает как обычно. Режимы меняют активную схему электропитания: перед удалением выберите режим «Сбалансированный». Он снимает потолок частоты.
 
 ## Вернуть защиту Windows

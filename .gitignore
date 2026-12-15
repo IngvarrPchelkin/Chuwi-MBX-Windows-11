@@ -1,0 +1,15 @@
+# дампы флеш-памяти содержат личные данные
+*.rom
+*.fd
+*.cap
+bios-dump*
+# чужие модули и программы
+*.bin
+*.sys
+*.exe
+# логи и рабочие файлы
+*.log
+before-*.txt
+after-*.txt
+patch-*.txt
+__pycache__/

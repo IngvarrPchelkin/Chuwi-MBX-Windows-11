@@ -12,6 +12,10 @@
   Во сне и при выключенном ноутбуке лимит не действует.
   Нужно: администратор, PawnIO, LpcIO.bin рядом со скриптом.
   Для лимитов мощности, температуры и ватт: ещё IntelMSR.bin из того же архива PawnIO.Modules.
+
+  Как устроен файл: разделы помечены строками "===== N. ... =====".
+  Что и куда пишется и как это откатить: docs/12-how-it-works.md
+  Установка и удаление: docs/11-install.md
 #>
 #Requires -RunAsAdministrator
 param(
@@ -19,6 +23,7 @@ param(
     [switch]$Uninstall,
     [string]$Module = "$PSScriptRoot\LpcIO.bin"
 )
+# =====  1. Автозапуск: задача планировщика "MiniBook charge limit"  =====
 $ErrorActionPreference = 'Stop'
 $task = 'MiniBook charge limit'
 function Test-Autostart {
@@ -47,6 +52,9 @@ if ($Install) {
     Write-Host 'Автозапуск установлен, значок запущен. Папку со скриптом не перемещайте.'; return
 }
 
+# =====  2. Код на C#: всё, что трогает железо  =====
+# MbEngine - EC (заряд, кулер, разряд); MbCpu - регистры процессора;
+# MbPower - чтение настроек электропитания; MbCounters - частота и загрузка; MbScreen - частота экрана.
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
 Add-Type -TypeDefinition @'
 using System;
@@ -55,6 +63,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
+// Всё общение с EC (ITE IT5570E) идёт через подписанный модуль LpcIO и порты SuperIO 0x2E/0x2F.
+// Разрешённые для записи адреса перечислены в Put, PutSmb и PutFan. Подробно: docs/12-how-it-works.md
 public class MbEngine {
     const string Dll = @"C:\Program Files\PawnIO\PawnIOLib.dll";
     [DllImport(Dll)] static extern int pawnio_open(out IntPtr h);
@@ -96,6 +106,7 @@ public class MbEngine {
     int fanEc = -1, fanWritten = -1, rpmDuty = -1, rpmWanted;
     System.Diagnostics.Stopwatch rpmClock = System.Diagnostics.Stopwatch.StartNew();
 
+    // ---- кулер: регистр ШИМ 0x1809, датчики и тахометр ----
     void PutFan(int duty) {
         // только этот регистр и только в пределах 30..72 %
         duty = Math.Max(0x4C, Math.Min(0xB8, duty));
@@ -160,6 +171,8 @@ public class MbEngine {
     }
     public void Close() { pawnio_close(h); }
 
+    // ---- доступ к EC: выбрать 16-битный адрес XRAM и прочитать или записать байт ----
+    // Мьютекс Access_ISABUS.HTP.Method общий с HWiNFO и другими мониторами, чтобы не мешать друг другу.
     ulong Exec(string name, ulong[] input, int outCount) {
         ulong[] output = new ulong[1];
         IntPtr ret;
@@ -327,6 +340,8 @@ public class MbEngine {
         } finally { timeEndPeriod(2); }
     }
 
+    // ---- лимит заряда ----
+    // Release: вернуть настоящие значения, когда удержание больше не нужно.
     // EC сам не всегда перечитывает подменённые ячейки, поэтому возвращаем настоящие значения
     void Release() {
         int real = Read(0x0723);
@@ -340,6 +355,8 @@ public class MbEngine {
         }
     }
 
+    // ---- главный цикл (отдельный поток) ----
+    // Решает, держать ли заряд (Holding), нужен ли разряд, и пишет лог.
     void Run() {
         int lastLimit = -1, lastStart = -1, start = 0, charging = 0, failures = 0, lastFan = 0, lastValue = 0;
         bool cycle = false;              // идёт заряд от порога начала до лимита
@@ -441,6 +458,7 @@ public class MbEngine {
 }
 
 // Датчики и лимиты мощности процессора через подписанный модуль IntelMSR
+// PL1/PL2 (MSR 0x610), температура (0x1A2, 0x1B1), энергия (0x606, 0x611), андервольт (0x150).
 public class MbCpu {
     const string Dll = @"C:\Program Files\PawnIO\PawnIOLib.dll";
     [DllImport(Dll)] static extern int pawnio_open(out IntPtr h);
@@ -513,6 +531,7 @@ public class MbCpu {
 }
 
 // Настройки активной схемы питания напрямую, без запуска powercfg
+// Только чтение. Изменения делает PowerShell командой powercfg.
 public static class MbPower {
     [DllImport("powrprof.dll")] static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr guid);
     [DllImport("powrprof.dll")] static extern uint PowerReadACValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, out uint value);
@@ -614,6 +633,8 @@ public class MbScreen {
 
 [void][MbEngine]::SetProcessDPIAware()   # чтобы значок рисовался в настоящих пикселях
 
+# =====  3. Запуск: проверки и загрузка настроек  =====
+# Скрипт не работает, если EC не IT5570E или BIOS не DNN20A V2.51.
 $single = New-Object System.Threading.Mutex($false, 'Global\MiniBookChargeLimit')
 if (-not $single.WaitOne(0)) {
     [void][Windows.Forms.MessageBox]::Show('Лимитер уже запущен. Закройте прежний.', 'MiniBook')
@@ -670,6 +691,8 @@ $history = Join-Path $env:LOCALAPPDATA 'minibook-runtime.csv'
 $script:test = $null
 $script:window = $null
 
+# =====  4. Меню значка: заряд  =====
+# Настройки значка хранятся в %LOCALAPPDATA%\minibook-limit.json
 function Save-Settings {
     $st.Limit = $engine.Limit; $st.Start = $engine.Start_
     $st | ConvertTo-Json -Depth 5 | Set-Content $cfg -Encoding UTF8
@@ -754,6 +777,7 @@ $calibItem = Add-Item $chargeMenu.DropDownItems 'Калибровка батар
     if ($answer -eq 'Yes') { $st.Calib = 1; $engine.FullOnce = $true; Save-Settings }
 }
 
+# =====  5. Меню: производительность (меняет активную схему электропитания)  =====
 # Режим работы: сразу задаёт и ползунок «Режим питания», и предел частоты в схеме «Сбалансированная»
 $presets = @(
     @{ Name = 'Тихий (0,8 ГГц)'; Max = 99; Min = 5; MHz = 800; Boost = 0; Epp = 80; Overlay = '961cc777-2547-4f9d-8174-7d86181b8a7a' },
@@ -857,6 +881,7 @@ $cpuMenu.add_DropDownOpening({
     } catch { }
 })
 
+# =====  6. Меню: охлаждение, экран, оверлей, профили  =====
 # ---- кулер
 $fanMenu = Add-Item $menu.Items 'Охлаждение' $null $null
 $fans = @()
@@ -1097,6 +1122,7 @@ $menu.add_Opening({
     } catch { }
 })
 
+# =====  7. Окна, значок, датчики  =====
 # ---- окно «Батарея»
 function Get-BatteryReport {
     $lines = @(
@@ -1302,6 +1328,7 @@ function Step-Sensors {
     while ($script:history30.Count -gt 1800) { $script:history30.RemoveAt(0) }
 }
 
+# =====  8. То, что выполняется само раз в секунду  =====
 # ---- экран, лимиты мощности, калибровка
 function Step-Settings {
     # долгий разрыв между тиками значит, что ноутбук спал
@@ -1517,6 +1544,7 @@ function Show-Stats {
     $f.Show()
 }
 
+# =====  9. Андервольт (на нашем ноутбуке процессор значение не принимает)  =====
 # ---- андервольт
 # метка на диске: если после изменения напряжения ноутбук завис, при следующем запуске не применяем
 $uvMarker = Join-Path $env:LOCALAPPDATA 'minibook-undervolt.pending'
@@ -1674,6 +1702,8 @@ function Show-Power {
     $f.Show()
 }
 
+# =====  10. Таймер, запуск и аккуратный выход  =====
+# Блок finally возвращает EC, кулер и действие крышки. Если процесс снят принудительно, он не выполняется.
 $timer = New-Object Windows.Forms.Timer
 $timer.Interval = 1000
 $script:warned = $false

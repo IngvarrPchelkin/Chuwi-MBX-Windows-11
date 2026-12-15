@@ -19,7 +19,7 @@
 
   Скрипт берёт СВЕЖУЮ выгрузку и составляет из неё маленький файл только с нужными блоками:
   старые и чужие дампы не используются. Запись в настройки BIOS всё равно несёт риск,
-  что ноутбук не загрузится, а программатора для восстановления у вас нет.
+  что ноутбук не загрузится. Без программатора восстановить его не получится.
 #>
 #Requires -RunAsAdministrator
 param([switch]$Apply, [switch]$Revert, [int]$Offset = -1)
@@ -48,6 +48,7 @@ if ($Offset -ge 0) {
         @{ Name = 'Offset Prefix';             Token = '3E6'; Offset = '2B4'; Open = $prefix; Stock = '00' })
 }
 
+# ---- разбор выгрузки SCEWIN: блок настройки ищется по Token, Offset и названию сразу ----
 $latin = [Text.Encoding]::GetEncoding(28591)   # байт в байт, чтобы не исказить файл
 function Export-Nvram([string]$file) {
     if (Test-Path $file) { Remove-Item $file }
@@ -104,6 +105,7 @@ function Get-All($parts) {
     $all
 }
 
+# ---- выгрузка -> маленький файл-патч -> подтверждение -> запись -> повторная выгрузка и сверка ----
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $parts = Export-Nvram "before-$stamp.txt"
 $header = $parts[0]
