@@ -8,6 +8,11 @@
     powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook-tray.ps1             # запуск
     powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook-tray.ps1 -Install    # автозапуск
     powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook-tray.ps1 -Uninstall
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook-tray.ps1 -Stop       # попросить работающий значок выйти
+
+  Сторож: задача планировщика раз в 5 минут запускает значок, если он аварийно завершился.
+  После «Выход» из меню сторож молчит до следующего входа в Windows. Без сторожа: -Install -NoWatchdog.
+  Обычная установка со всем нужным: setup.ps1.
 
   Во сне и при выключенном ноутбуке лимит не действует.
   Нужно: администратор, PawnIO, LpcIO.bin рядом со скриптом.
@@ -21,40 +26,88 @@
 param(
     [switch]$Install,
     [switch]$Uninstall,
+    [switch]$Stop,
+    [switch]$NoWatchdog,
+    [switch]$Task,            # ставит планировщик: запуск без лишних окон
     [string]$Module = "$PSScriptRoot\LpcIO.bin"
 )
 # =====  1. Автозапуск: задача планировщика "MiniBook charge limit"  =====
 $ErrorActionPreference = 'Stop'
 $task = 'MiniBook charge limit'
+$mutexName = 'Global\MiniBookChargeLimit'          # занят, пока значок работает
+$stopName = 'Global\MiniBookChargeLimitStop'       # сигнал «выйди сам и верни всё на место»
+$stopMark = Join-Path $env:LOCALAPPDATA 'minibook-limit.stopped'
+$failMark = Join-Path $env:LOCALAPPDATA 'minibook-limit.failed'
+# идентификатор текущего входа в Windows: после выхода из учётной записи он другой
+$session = [string]([Security.Principal.WindowsIdentity]::GetCurrent().Groups |
+    Where-Object { $_.Value -like 'S-1-5-5-*' } | Select-Object -First 1).Value
+function Test-Mark([string]$file) {
+    [bool]($session -and (Test-Path $file) -and ([string](Get-Content $file -Raw)).Trim() -eq $session)
+}
+# $true, если мьютекс освободился за отведённое время, то есть значок больше не работает
+function Wait-Free([int]$ms) {
+    $m = New-Object System.Threading.Mutex($false, $mutexName)
+    try {
+        try { $free = $m.WaitOne($ms) } catch [System.Threading.AbandonedMutexException] { $free = $true }
+        if ($free) { $m.ReleaseMutex() }
+        $free
+    } finally { $m.Dispose() }
+}
+function Stop-Running {
+    try {
+        $e = [System.Threading.EventWaitHandle]::OpenExisting($stopName)
+        [void]$e.Set(); $e.Dispose()
+        if (Wait-Free 20000) { return $true }
+    } catch { }        # значок не запущен или это старая версия без сигнала
+    Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    Wait-Free 5000
+}
 function Test-Autostart {
     $t = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
     [bool]($t -and $t.Actions[0].Arguments -like "*$PSCommandPath*")
 }
-function Register-Autostart {
+function Register-Autostart([bool]$watchdog = $true) {
     $user = "$env:USERDOMAIN\$env:USERNAME"
-    $arg = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath
+    $arg = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Task' -f $PSCommandPath
     $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
-    $t = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
     $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
-    $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $task -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null
+    $triggers = @($logon)
+    if ($watchdog) {
+        # пока значок жив, IgnoreNew не даёт запустить второй экземпляр
+        $triggers += New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    }
+    try {
+        Register-ScheduledTask -TaskName $task -Action $a -Trigger $triggers -Principal $p -Settings $s -Force | Out-Null
+    } catch {
+        if (-not $watchdog) { throw }
+        Write-Warning "Сторож не создался ($($_.Exception.Message)). Ставлю только запуск при входе."
+        Register-ScheduledTask -TaskName $task -Action $a -Trigger $logon -Principal $p -Settings $s -Force | Out-Null
+    }
+}
+if ($Stop) {
+    if (Stop-Running) { Write-Host 'Значок остановлен.'; return }
+    Write-Warning 'Значок не отвечает. Выйдите из него через меню.'; exit 1
 }
 if ($Uninstall) {
-    Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName $task -Confirm:$false
+    if (-not (Stop-Running)) { Write-Warning 'Значок не отвечает. Выйдите из него через меню и повторите.'; exit 1 }
+    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item $stopMark, $failMark -ErrorAction SilentlyContinue
     Write-Host 'Автозапуск удалён.'; return
 }
 if ($Install) {
-    Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-    Register-Autostart
+    if (-not (Stop-Running)) { Write-Warning 'Значок не отвечает. Выйдите из него через меню и повторите.'; exit 1 }
+    Remove-Item $stopMark, $failMark -ErrorAction SilentlyContinue
+    Register-Autostart (-not $NoWatchdog)
     Start-ScheduledTask -TaskName $task
     Write-Host 'Автозапуск установлен, значок запущен. Папку со скриптом не перемещайте.'; return
 }
+# после «Выход» сторож не поднимает значок до следующего входа в Windows
+if ($Task -and (Test-Mark $stopMark)) { return }
+Remove-Item $stopMark -ErrorAction SilentlyContinue
 
-# =====  2. Код на C#: всё, что трогает железо  =====
-# MbEngine - EC (заряд, кулер, разряд); MbCpu - регистры процессора;
-# MbPower - чтение настроек электропитания; MbCounters - частота и загрузка; MbScreen - частота экрана.
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
 Add-Type -TypeDefinition @'
 using System;
@@ -114,11 +167,27 @@ public class MbEngine {
         try { Point(0x1809); Cfg(0x2F, duty); }
         finally { Unlock(); }
     }
+    // Тахометр: старший байт читаем до и после младшего, чтобы не поймать «разорванное» значение
+    int ReadTach() {
+        for (int k = 0; k < 3; k++) {
+            int hi = Read(0x181F), lo = Read(0x181E), hi2 = Read(0x181F);
+            if (hi == hi2) return (hi << 8) | lo;
+        }
+        return -1;
+    }
+    bool rpmSpike; int spikes, ecOverrides;
     void Sense() {
         TempCpu = Read(0x0470);
         TempBoard = Read(0x0415);
-        int tach = (Read(0x181F) << 8) | Read(0x181E);
-        FanRpm = (tach == 0 || tach == 0xFFFF) ? 0 : 1875000 / tach;
+        int tach = ReadTach();
+        if (tach >= 0) {
+            int rpm = (tach == 0 || tach == 0xFFFF) ? 0 : 1875000 / tach;
+            // одиночный скачок больше 30 % не принимаем сразу: если он настоящий, повторится на следующем замере
+            if (FanRpm > 1000 && Math.Abs(rpm - FanRpm) > FanRpm * 3 / 10 && !rpmSpike) {
+                rpmSpike = true;
+                if (++spikes <= 30) Log("Кулер: скачок оборотов " + FanRpm + " -> " + rpm + ", ШИМ=" + Read(0x1809) + ", режим=" + FanMode);
+            } else { rpmSpike = false; FanRpm = rpm; }
+        }
         FanPercent = Read(0x1809) * 100 / 255;
     }
     void FanRestore() {
@@ -131,7 +200,11 @@ public class MbEngine {
         int mode = FanMode;
         if (mode == 0) { FanRestore(); return; }
         int cur = Read(0x1809);
-        if (cur != fanWritten) fanEc = cur;      // это значение поставил сам EC
+        if (cur != fanWritten) {
+            fanEc = cur;                         // это значение поставил сам EC
+            if (fanWritten >= 0 && ++ecOverrides <= 30)
+                Log("Кулер: EC изменил ШИМ " + fanWritten + " -> " + cur + " (режим " + mode + ", задано " + FanValue + ")");
+        }
         int t = TempCpu;
         if (t >= 75 || t <= 0 || t > 110) FanHot = true;
         else if (t <= 65) FanHot = false;
@@ -140,8 +213,10 @@ public class MbEngine {
             // подбираем ШИМ по тахометру, раз в полторы секунды
             if (rpmDuty < 0 || rpmWanted != FanValue) { rpmDuty = cur; rpmWanted = FanValue; }
             int err = FanValue - FanRpm;
-            if (!FanHot && Math.Abs(err) > 100 && rpmClock.ElapsedMilliseconds >= 1500) {
-                int step = Math.Max(-8, Math.Min(8, err / 150));
+            if (!FanHot && Math.Abs(err) > 150 && rpmClock.ElapsedMilliseconds >= 2000) {
+                // далеко от цели шагаем крупно, рядом мелко: так обороты не раскачиваются
+                int big = Math.Abs(err) > 600 ? 8 : 2;
+                int step = Math.Max(-big, Math.Min(big, err / 150));
                 if (step == 0) step = Math.Sign(err);
                 rpmDuty = Math.Max(0x4C, Math.Min(0xB8, rpmDuty + step));
                 rpmClock.Restart();
@@ -332,8 +407,11 @@ public class MbEngine {
                     if ((Read(0x048F) | (Read(0x0490) << 8)) != rc) { Put(0x048F, rc & 0xFF); Put(0x0490, rc >> 8); }
                 }
                 // замер: идёт ли заряд, пока мы его держим
-                if (++ticks % 8 == 0) { samples++; if (Word(0x0584) != 0) leaks++; }
-                if (ticks % 8 == 4) FanApply();
+                if (++ticks % 8 == 0) {
+                    samples++;
+                    if (Word(0x0584) != 0) { leaks++; if (leaks <= 5 || leaks % 100 == 0) Log("Заряд идёт при удержании (" + leaks + "): " + State()); }
+                }
+                if (ticks % 2 == 1) FanApply();      // чаще, чтобы перехватывать смену ШИМ со стороны EC
                 if (Discharging) DischargeStep();
                 Thread.Sleep(4);
             }
@@ -635,24 +713,37 @@ public class MbScreen {
 
 # =====  3. Запуск: проверки и загрузка настроек  =====
 # Скрипт не работает, если EC не IT5570E или BIOS не DNN20A V2.51.
-$single = New-Object System.Threading.Mutex($false, 'Global\MiniBookChargeLimit')
-if (-not $single.WaitOne(0)) {
-    [void][Windows.Forms.MessageBox]::Show('Лимитер уже запущен. Закройте прежний.', 'MiniBook')
+$single = New-Object System.Threading.Mutex($false, $mutexName)
+try { $mine = $single.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $mine = $true }
+if (-not $mine) {
+    if (-not $Task) { [void][Windows.Forms.MessageBox]::Show('Лимитер уже запущен. Закройте прежний.', 'MiniBook') }
     return
 }
+$stopEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $stopName)
+[void]$stopEvent.Reset()
 
 $cfg = Join-Path $env:LOCALAPPDATA 'minibook-limit.json'
 $engine = New-Object MbEngine
 $engine.LogFile = Join-Path $env:LOCALAPPDATA 'minibook-limit.log'
+# чтобы журнал не рос бесконечно: больше 2 МБ переносим в .old
+if ((Test-Path $engine.LogFile) -and (Get-Item $engine.LogFile).Length -gt 2097152) {
+    Move-Item $engine.LogFile "$($engine.LogFile).old" -Force -ErrorAction SilentlyContinue
+}
 try {
     $engine.Open([IO.File]::ReadAllBytes($Module))
     if ($engine.Read(0x2000) -ne 0x55 -or $engine.Read(0x2001) -ne 0x70) { throw 'Это не IT5570E.' }
     $bios = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
     if ($bios -ne 'DNN20A V2.51') { throw "Только для DNN20A V2.51, а здесь: $bios" }
 } catch {
-    [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MiniBook: лимит не запущен')
+    $engine.Log("Не запустился: $($_.Exception.Message)")
+    # сторож повторяет попытки, поэтому окно показываем один раз за вход
+    if (-not ($Task -and (Test-Mark $failMark))) {
+        if ($session) { Set-Content $failMark $session }
+        [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MiniBook: лимит не запущен')
+    }
     return
 }
+Remove-Item $failMark -ErrorAction SilentlyContinue
 $st = @{ Limit = 80; Start = 0; Icon = 'ring'; HzAc = 0; HzDc = 0; BrightDc = 0; Pl1 = 0; Pl2 = 0
     Hud = $false; HudX = 40; HudY = 40; Calib = 0; HzSplit = $false; HzOne = 0; StayAwake = $false
     FanMode = 0; FanValue = 50; HudFields = 'temp,power,freq,fan,battery'; ChartFields = 'temp,power,rpm,battery'
@@ -1087,7 +1178,10 @@ $autoItem = Add-Item $menu.Items 'Запускать при входе в Window
 }
 [void](Add-Item $menu.Items 'Открыть лог' $null { Start-Process notepad.exe $engine.LogFile })
 [void]$menu.Items.Add('-')
-[void](Add-Item $menu.Items 'Выход' $null { [Windows.Forms.Application]::ExitThread() })
+[void](Add-Item $menu.Items 'Выход' $null {
+    if ($session) { Set-Content $stopMark $session }
+    [Windows.Forms.Application]::ExitThread()
+})
 $icon.ContextMenuStrip = $menu
 
 # Галочки обновляются при открытии меню
@@ -1709,6 +1803,11 @@ $timer.Interval = 1000
 $script:warned = $false
 $script:cpuUsed = 0
 $timer.add_Tick({
+    if ($stopEvent.WaitOne(0)) {
+        $engine.Log('Получен сигнал остановки')
+        [Windows.Forms.Application]::ExitThread()
+        return
+    }
     $script:tickNo++
     $watch = [Diagnostics.Stopwatch]::StartNew()
     try {
@@ -1753,4 +1852,6 @@ try {
     Remove-Item $uvMarker -ErrorAction SilentlyContinue
     if ($st.StayAwake) { Set-Stay $false; Save-Settings }
     $engine.Stop()
+    $stopEvent.Dispose()
+    $single.ReleaseMutex()
 }

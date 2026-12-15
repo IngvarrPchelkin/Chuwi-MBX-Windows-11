@@ -1,0 +1,207 @@
+﻿<#
+  Установщик и деинсталлятор набора для CHUWI MiniBook X (BIOS DNN20A V2.51).
+
+  Что делает -Install (PowerShell от администратора, под вашей же учётной записью):
+    1. Проверяет BIOS (только DNN20A V2.51).
+    2. Ставит PawnIO (драйвер доступа к EC и MSR), если его нет. Через winget; ID namazso.PawnIO ТРЕБУЕТ ПРОВЕРКИ.
+    3. Находит LpcIO.bin и IntelMSR.bin рядом со скриптом. Если их нет, скачивает PawnIO.Modules 0.2.11 и сверяет
+       SHA-256. Сумма взята из стороннего источника и НЕ проверена нами по GitHub: при несовпадении установка
+       остановится и попросит положить файлы вручную. Совместимость LpcIO.bin 0.2.11 с нашим скриптом не проверена.
+    4. Делает снимок настроек Windows, которые меняет значок (питание процессора, режим питания, закрытие крышки,
+       яркость, частота экрана), в %LOCALAPPDATA%\minibook-backup.json. Уже существующий снимок не перезаписывается.
+       Если значок запускали раньше, снимок содержит уже изменённые им значения.
+    5. Копирует файлы в C:\Program Files\MiniBook (туда обычный пользователь писать не может: задача идёт с
+       высшими правами, поэтому запускать её из папки пользователя нельзя).
+    6. Создаёт задачу планировщика «MiniBook charge limit» (запуск при входе плюс сторож раз в 5 минут) и запускает значок.
+
+  Что делает -Uninstall:
+    остановка значка (он сам возвращает EC и кулер), удаление задач, возврат настроек из снимка, удаление ярлыка
+    «Герцовка», удаление только перечисленных файлов, папки (если пуста) и файлов в %LOCALAPPDATA%.
+    PawnIO удаляется только с -RemovePawnIO (им могут пользоваться HWiNFO, LibreHardwareMonitor и другие).
+
+  Остаётся после удаления (честно): записи журнала планировщика Windows; файл minibook-stats-*.csv на рабочем столе
+  (это ваши данные); сам PawnIO без -RemovePawnIO; ThrottleStop, если вы его ставили. Перезагрузка сбрасывает лимиты
+  мощности и смещение напряжения, поставленные из Windows.
+
+  Примеры:
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Install
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Status
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Uninstall [-RemovePawnIO] [-KeepSettings]
+#>
+#Requires -RunAsAdministrator
+param(
+    [switch]$Install,
+    [switch]$Uninstall,
+    [switch]$Status,
+    [switch]$RemovePawnIO,
+    [switch]$KeepSettings,      # при удалении не возвращать настройки Windows из снимка
+    [switch]$NoWatchdog,
+    [switch]$Yes,               # не спрашивать подтверждения
+    [string]$Dir = (Join-Path $env:ProgramFiles 'MiniBook')
+)
+$ErrorActionPreference = 'Stop'
+$here = $PSScriptRoot
+$backup = Join-Path $env:LOCALAPPDATA 'minibook-backup.json'
+$pawnLib = Join-Path $env:ProgramFiles 'PawnIO\PawnIOLib.dll'
+$modulesUrl = 'https://github.com/namazso/PawnIO.Modules/releases/download/0.2.11/release_0_2_11.zip'
+$modulesSha = '43608cb89bc84247fef1368a139013f7d043e17db6d6c8dfc9b46bf0905a81f4'   # из стороннего источника, проверить
+# единственный список того, что мы кладём в папку установки и что потом удаляем
+$files = @('minibook-tray.ps1', 'refresh-rate.ps1', 'throttlestop-setup.ps1', 'LpcIO.bin', 'IntelMSR.bin')
+$userFiles = @('minibook-limit.json', 'minibook-limit.log', 'minibook-limit.log.old', 'minibook-limit.stopped',
+    'minibook-limit.failed', 'minibook-runtime.csv', 'minibook-undervolt.pending', 'minibook-throttlestop.log', 'minibook-backup.json')
+$tasks = @('MiniBook charge limit', 'MiniBook ThrottleStop')
+# параметры питания, которые меняет значок: подраздел, псевдоним
+$settings = @(
+    @('SUB_PROCESSOR', 'PROCTHROTTLEMAX'), @('SUB_PROCESSOR', 'PROCTHROTTLEMIN'), @('SUB_PROCESSOR', 'PROCFREQMAX'),
+    @('SUB_PROCESSOR', 'PERFBOOSTMODE'), @('SUB_PROCESSOR', 'PERFEPP'), @('SUB_PROCESSOR', 'CPMAXCORES'),
+    @('SUB_PROCESSOR', 'CPMINCORES'), @('SUB_BUTTONS', 'LIDACTION'), @('SUB_VIDEO', 'VIDEONORMALLEVEL'))
+
+function Say([string]$t) { Write-Host $t }
+function Confirm-Step([string]$q) {
+    if ($Yes) { return $true }
+    $a = Read-Host "$q (да/нет)"
+    $a.Trim().ToLower() -in @('да', 'д', 'y', 'yes')
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class MbOverlay {
+    [DllImport("powrprof.dll")] static extern uint PowerGetEffectiveOverlayScheme(out Guid g);
+    [DllImport("powrprof.dll")] static extern uint PowerSetActiveOverlayScheme(Guid g);
+    public static string Get() { Guid g; return PowerGetEffectiveOverlayScheme(out g) == 0 ? g.ToString() : ""; }
+    public static bool Set(string guid) { return PowerSetActiveOverlayScheme(new Guid(guid)) == 0; }
+}
+'@
+
+# значения в powercfg выводятся по-разному на разных языках, поэтому берём два последних числа 0x........ (сеть, батарея)
+function Get-Index([string]$sub, [string]$alias) {
+    $out = powercfg /query SCHEME_CURRENT $sub $alias 2>&1 | Out-String
+    $m = [regex]::Matches($out, '0x[0-9a-fA-F]{8}')
+    if ($m.Count -lt 2) { return $null }
+    @{ Ac = [Convert]::ToInt64($m[$m.Count - 2].Value, 16); Dc = [Convert]::ToInt64($m[$m.Count - 1].Value, 16) }
+}
+function Get-Hz {
+    $r = & (Join-Path $here 'refresh-rate.ps1') 2>&1 | Out-String
+    if ($r -match 'Сейчас:\s*(\d+)') { [int]$Matches[1] } else { 0 }
+}
+function Save-Backup {
+    if (Test-Path $backup) { Say 'Снимок настроек уже есть, не перезаписываю.'; return }
+    $snap = @{ Date = (Get-Date).ToString('s'); Overlay = [MbOverlay]::Get(); Hz = Get-Hz; Values = @{} }
+    foreach ($s in $settings) {
+        $v = Get-Index $s[0] $s[1]
+        if ($v) { $snap.Values["$($s[0])/$($s[1])"] = $v } else { Say "  не удалось прочитать $($s[1]), он не будет восстановлен" }
+    }
+    $snap | ConvertTo-Json -Depth 4 | Set-Content $backup -Encoding UTF8
+    Say "Снимок настроек: $backup"
+}
+function Restore-Backup {
+    if (-not (Test-Path $backup)) { Say 'Снимка настроек нет, ничего не возвращаю.'; return }
+    $snap = Get-Content $backup -Raw | ConvertFrom-Json
+    foreach ($p in $snap.Values.PSObject.Properties) {
+        $sub, $alias = $p.Name -split '/'
+        powercfg /setacvalueindex SCHEME_CURRENT $sub $alias ([int64]$p.Value.Ac) 2>&1 | Out-Null
+        powercfg /setdcvalueindex SCHEME_CURRENT $sub $alias ([int64]$p.Value.Dc) 2>&1 | Out-Null
+    }
+    powercfg /setactive SCHEME_CURRENT 2>&1 | Out-Null
+    if ($snap.Overlay) { [void][MbOverlay]::Set($snap.Overlay) }
+    if ($snap.Hz -gt 0) { try { & (Join-Path $here 'refresh-rate.ps1') -Set $snap.Hz | Out-Null } catch { Say "Частоту $($snap.Hz) Гц вернуть не удалось: $($_.Exception.Message)" } }
+    Say 'Настройки Windows возвращены из снимка.'
+}
+function Test-Running {
+    $e = $null
+    if ([System.Threading.EventWaitHandle]::TryOpenExisting('Global\MiniBookChargeLimitStop', [ref]$e)) { $e.Dispose(); return $true }
+    $false
+}
+function Find-PawnModules {
+    # ищем LpcIO.bin и IntelMSR.bin: рядом со скриптом, иначе скачиваем архив
+    $missing = @('LpcIO.bin', 'IntelMSR.bin') | Where-Object { -not (Test-Path (Join-Path $here $_)) }
+    if (-not $missing) { return }
+    Say "Не хватает: $($missing -join ', '). Скачиваю PawnIO.Modules 0.2.11."
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('minibook-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory $tmp | Out-Null
+    try {
+        $zip = Join-Path $tmp 'modules.zip'
+        Invoke-WebRequest -Uri $modulesUrl -OutFile $zip -UseBasicParsing
+        $h = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+        if ($h -ne $modulesSha) {
+            throw "Контрольная сумма архива $h не совпала с ожидаемой. Скачайте LpcIO.bin и IntelMSR.bin сами (github.com/namazso/PawnIO.Modules/releases), положите рядом со скриптом и повторите."
+        }
+        Expand-Archive $zip -DestinationPath (Join-Path $tmp 'x')
+        foreach ($m in $missing) {
+            $f = Get-ChildItem (Join-Path $tmp 'x') -Recurse -Filter $m | Select-Object -First 1
+            if (-not $f) { throw "В архиве нет $m." }
+            Copy-Item $f.FullName (Join-Path $here $m)
+        }
+    } finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+if ($Status) {
+    Say ("BIOS: {0}" -f (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion)
+    Say ("PawnIO: {0}" -f $(if (Test-Path $pawnLib) { 'установлен' } else { 'нет' }))
+    Say ("Папка {0}: {1}" -f $Dir, $(if (Test-Path $Dir) { (Get-ChildItem $Dir | ForEach-Object Name) -join ', ' } else { 'нет' }))
+    foreach ($t in $tasks) { Say ("Задача «{0}»: {1}" -f $t, $(if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) { 'есть' } else { 'нет' })) }
+    Say ("Значок работает: {0}" -f $(if (Test-Running) { 'да' } else { 'нет' }))
+    Say ("Снимок настроек: {0}" -f $(if (Test-Path $backup) { $backup } else { 'нет' }))
+    return
+}
+
+if ($Install) {
+    $bios = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
+    if ($bios -ne 'DNN20A V2.51') { throw "Только для DNN20A V2.51, а здесь: $bios" }
+    foreach ($f in 'minibook-tray.ps1', 'refresh-rate.ps1', 'throttlestop-setup.ps1') {
+        if (-not (Test-Path (Join-Path $here $f))) { throw "Рядом со скриптом нет $f. Запускайте setup.ps1 из папки tools репозитория." }
+    }
+    Say 'Будет установлено: PawnIO (если нет), файлы в папку программ, задача планировщика с высшими правами.'
+    if (-not (Confirm-Step 'Продолжить?')) { Say 'Отменено.'; return }
+
+    if (-not (Test-Path $pawnLib)) {
+        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) { throw 'Нет winget. Установите PawnIO с pawnio.eu и повторите.' }
+        Say 'Ставлю PawnIO через winget.'
+        winget install --id namazso.PawnIO --exact --accept-package-agreements --accept-source-agreements
+        if (-not (Test-Path $pawnLib)) { throw 'PawnIO не установился (ID пакета требует проверки). Установите вручную с pawnio.eu и повторите.' }
+    }
+    Find-PawnModules
+    Save-Backup
+
+    New-Item -ItemType Directory $Dir -Force | Out-Null
+    foreach ($f in $files) { Copy-Item (Join-Path $here $f) (Join-Path $Dir $f) -Force }
+    Say "Файлы скопированы в $Dir"
+
+    $args2 = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Dir 'minibook-tray.ps1'), '-Install')
+    if ($NoWatchdog) { $args2 += '-NoWatchdog' }
+    & powershell.exe @args2
+    if ($LASTEXITCODE) { throw 'Не удалось создать задачу.' }
+    Start-Sleep -Seconds 8
+    if (Test-Running) { Say 'Готово: значок запущен, автозапуск настроен.' }
+    else { Say "Задача создана, но значок пока не запущен. Смотрите %LOCALAPPDATA%\minibook-limit.log и docs/11-install.md." }
+    return
+}
+
+if ($Uninstall) {
+    Say 'Будут остановлены значок и задачи, удалены файлы установки и возвращены настройки Windows.'
+    if (-not (Confirm-Step 'Продолжить?')) { Say 'Отменено.'; return }
+    $tray = Join-Path $Dir 'minibook-tray.ps1'
+    if (-not (Test-Path $tray)) { $tray = Join-Path $here 'minibook-tray.ps1' }
+    if (Test-Path $tray) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tray -Uninstall
+        if ($LASTEXITCODE) { throw 'Значок не остановился. Выйдите из него через меню трея и повторите: удаление не продолжено, чтобы не оставить EC в подменённом состоянии.' }
+    } else {
+        foreach ($t in $tasks[0]) { Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
+    }
+    Unregister-ScheduledTask -TaskName $tasks[1] -Confirm:$false -ErrorAction SilentlyContinue
+    if (-not $KeepSettings) { Restore-Backup }
+    Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Герцовка.lnk') -ErrorAction SilentlyContinue
+    foreach ($f in $files) { Remove-Item (Join-Path $Dir $f) -ErrorAction SilentlyContinue }
+    if ((Test-Path $Dir) -and -not (Get-ChildItem $Dir -Force)) { Remove-Item $Dir }
+    elseif (Test-Path $Dir) { Say "В $Dir остались посторонние файлы, папку не трогаю." }
+    foreach ($f in $userFiles) { Remove-Item (Join-Path $env:LOCALAPPDATA $f) -ErrorAction SilentlyContinue }
+    if ($RemovePawnIO) {
+        if (Get-Command winget -ErrorAction SilentlyContinue) { winget uninstall --id namazso.PawnIO --exact }
+        else { Say 'Нет winget: удалите PawnIO через «Приложения».' }
+    } else { Say 'PawnIO оставлен (нужен другим программам). Удалить: -RemovePawnIO.' }
+    Say 'Готово. Лимиты мощности и смещение напряжения сбросятся при перезагрузке.'
+    return
+}
+
+Say 'Укажите -Install, -Uninstall или -Status. Подробнее: docs/11-install.md'

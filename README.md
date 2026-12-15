@@ -1,9 +1,6 @@
 # CHUWI MiniBook X (N150) — тонкая настройка BIOS и Windows 11
 
-![Модель](https://img.shields.io/badge/модель-CHUWI_MiniBook_X_N150-blue)
-![BIOS](https://img.shields.io/badge/BIOS-DNN20A_V2.51-informational)
-![Windows](https://img.shields.io/badge/Windows-11-0078D4)
-![Лицензия](https://img.shields.io/badge/лицензия-MIT-green)
+**Модель:** CHUWI MiniBook X N150 · **BIOS:** DNN20A V2.51 · **ОС:** Windows 11 · **Лицензия:** [MIT](LICENSE)
 
 > **!!! Чистый вайбкодинг от beZZard-the-human, основная работа проведена Claude AI и прочими AI !!!**
 
@@ -35,7 +32,7 @@
    powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook-tray.ps1
    ```
 
-Подробно, с автозапуском и удалением: [установка](docs/11-install.md).
+Одной командой, с автозапуском, сторожем и полным удалением: `tools\setup.ps1 -Install` / `-Uninstall`. Подробно: [установка](docs/11-install.md).
 
 ## Что даёт это руководство
 
@@ -50,23 +47,23 @@
 
 ## Статус функций
 
-✅ проверено · 🟡 частично · ⚪ сделано, но не проверено · ❌ не получилось · ⏳ в планах
+Статусы: **Работает** (проверено на ноутбуке) · **Частично** · **Не проверено** (сделано, но не опробовано) · **Не получилось** · **В планах**
 
 | Функция | Статус | Где описано |
 |---|---|---|
-| Лимит заряда из Windows (во сне и при выключении не действует) | ✅ | [шаг 10](docs/10-charge-limit.md), [как устроен](docs/12-how-it-works.md#как-устроен-лимит-заряда-коротко-для-пересказа-другу) |
-| Разряд до лимита при воткнутом кабеле | 🟡 | [шаг 10](docs/10-charge-limit.md#разряд-от-сети) |
-| Режимы, потолок частоты, турбо-буст, ядра | ✅ | [шаг 10](docs/10-charge-limit.md#меню) |
-| Лимиты мощности PL1/PL2 | 🟡 | [шаг 10](docs/10-charge-limit.md#лимиты-мощности), [шаг 5](docs/05-power-limits-throttlestop.md) |
-| Управление кулером | ✅ проценты, ⚪ об/мин | [шаг 10](docs/10-charge-limit.md#кулер) |
-| Переключение частоты экрана (герцовки) | ✅ | [шаг 10](docs/10-charge-limit.md#меню) |
-| Разблокировка BIOS из Windows | ✅ | [шаг 1](docs/01-bios-unlock.md) |
-| Выгрузка настроек через SCEWIN | ✅ | [шаг 2](docs/02-bios-export-scewin.md) |
-| CFG Lock, Tcc Offset, Network Stack | ✅ | [шаг 3](docs/03-bios-settings.md) |
-| Сон S3 и гибернация | ✅ сон, ночной расход не замерен | [шаг 4](docs/04-sleep-s3.md) |
-| Андервольт | ❌ из Windows; через BIOS не проверено | [шаг 3](docs/03-bios-settings.md#андервольт) |
-| Память 4800 MT/s | ⏳ | [шаг 7](docs/07-memory-experiment.md) |
-| Портретный экран вне Windows (BIOS, загрузка) | ⏳ | [железо](docs/hardware.md#экран) |
+| Лимит заряда из Windows (во сне и при выключении не действует) | Работает | [шаг 10](docs/10-charge-limit.md), [как устроен](docs/12-how-it-works.md#как-устроен-лимит-заряда-коротко-для-пересказа-другу) |
+| Разряд до лимита при воткнутом кабеле | Частично | [шаг 10](docs/10-charge-limit.md#разряд-от-сети) |
+| Режимы, потолок частоты, турбо-буст, ядра | Работает | [шаг 10](docs/10-charge-limit.md#меню) |
+| Лимиты мощности PL1/PL2 | Частично | [шаг 10](docs/10-charge-limit.md#лимиты-мощности), [шаг 5](docs/05-power-limits-throttlestop.md) |
+| Управление кулером | Работает: проценты. Не проверено: обороты | [шаг 10](docs/10-charge-limit.md#кулер) |
+| Переключение частоты экрана (герцовки) | Работает | [шаг 10](docs/10-charge-limit.md#меню), [отдельный скрипт](docs/12-how-it-works.md#refresh-rateps1) |
+| Разблокировка BIOS из Windows | Работает | [шаг 1](docs/01-bios-unlock.md) |
+| Выгрузка настроек через SCEWIN | Работает | [шаг 2](docs/02-bios-export-scewin.md) |
+| CFG Lock, Tcc Offset, Network Stack | Работает | [шаг 3](docs/03-bios-settings.md) |
+| Сон S3 и гибернация | Работает: сон. Ночной расход не замерен | [шаг 4](docs/04-sleep-s3.md) |
+| Андервольт | Не получилось из Windows. Через BIOS не проверено | [шаг 3](docs/03-bios-settings.md#андервольт) |
+| Память 4800 MT/s | В планах | [шаг 7](docs/07-memory-experiment.md) |
+| Портретный экран вне Windows (BIOS, загрузка) | В планах | [железо](docs/hardware.md#экран) |
 
 Полный список с примечаниями: [совместимость](docs/compatibility.md).
 
@@ -100,16 +97,22 @@ README.md            эта страница
 CONTRIBUTING.md      как дополнять репозиторий
 docs/                инструкции и справочники
 tools/               скрипты (PowerShell, Python)
+config/              карта регистров EC (json) и шаблон профиля ThrottleStop
 bios/                выгрузка настроек BIOS и файлы экспериментов
 ```
 
 | Скрипт | Что делает |
 |---|---|
-| [`tools/minibook-tray.ps1`](tools/minibook-tray.ps1) | значок в трее |
+| [`tools/setup.ps1`](tools/setup.ps1) | установка и удаление всего набора |
+| [`tools/minibook-tray.ps1`](tools/minibook-tray.ps1) | значок в трее: лимит заряда, питание, кулер, экран |
+| [`tools/refresh-rate.ps1`](tools/refresh-rate.ps1) | частота экрана: список, установка, переключатель, ярлык |
+| [`tools/throttlestop-setup.ps1`](tools/throttlestop-setup.ps1) | автозапуск ThrottleStop и проверка, что напряжение применилось |
 | [`tools/learn-test.ps1`](tools/learn-test.ps1) | проба разряда от сети |
 | [`tools/bios-undervolt.ps1`](tools/bios-undervolt.ps1) | настройки андервольта в BIOS (**опасно**) |
 | [`tools/check-status.ps1`](tools/check-status.ps1) | отчёт о состоянии, только чтение |
 | [`tools/nvram_to_csv.py`](tools/nvram_to_csv.py) | выгрузка BIOS в Excel или CSV |
+
+Справочники в [`config/`](config/): [`ec-registers.json`](config/ec-registers.json) (карта регистров EC со статусами «проверено» и «не проверено») и [`throttlestop-profile.ini`](config/throttlestop-profile.ini) (шаблон, ждёт вашего настоящего `ThrottleStop.ini`).
 
 ## Для какой модели
 
