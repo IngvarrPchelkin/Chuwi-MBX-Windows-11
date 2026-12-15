@@ -8,11 +8,7 @@
 
 В BIOS нажмите **F9** (Load Optimized Defaults) → Yes → **F10** → Yes. Все параметры вернутся к заводским, включая скрытые.
 
-Через SCEWIN, из сделанной ранее копии:
-```powershell
-cd C:\SCEWIN
-.\SCEWIN_64.exe /i /s nvram_STOCK.txt
-```
+Через SCEWIN возвращайте **только отдельные пункты**: для андервольта `bios-undervolt.ps1 -Revert`. Полный дамп (`nvram_STOCK.txt`) целиком не импортируйте: в нём номера и смещения привязаны к конкретной версии BIOS, и неудачный импорт чуть не превратил один из ноутбуков в «кирпич». Настоящая страховка от этого: [копия микросхемы](14-flash-backup.md).
 
 ## Настройки Windows
 
@@ -33,12 +29,17 @@ powercfg /setactive scheme_current
 
 ThrottleStop — убрать автозапуск и перезагрузиться: лимиты вернутся к значениям драйвера Intel.
 ```powershell
-schtasks /delete /tn "ThrottleStop" /f
+.\throttlestop-setup.ps1 -Uninstall -Path C:\ThrottleStop     # если ставили нашим скриптом
+schtasks /delete /tn "ThrottleStop" /f                         # если создавали задачу вручную
 ```
 
 ## Значок лимита заряда и режимы
 
-Выйти из значка через меню и убрать автозапуск (PowerShell от администратора, из папки `tools`):
+Проще всего одной командой (возвращает и настройки Windows из снимка), PowerShell от администратора, из папки `tools`:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook.ps1 -Uninstall
+```
+Или только значок и автозапуск:
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook-tray.ps1 -Uninstall
 ```
