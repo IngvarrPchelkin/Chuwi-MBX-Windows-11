@@ -13,8 +13,18 @@
     .\refresh-rate.ps1 -Set 60               # поставить 60 Гц
     .\refresh-rate.ps1 -Toggle               # переключить между наименьшей и наибольшей
     .\refresh-rate.ps1 -Toggle -A 60 -B 120  # переключать между 60 и 120
+    .\refresh-rate.ps1 -Probe               # подбор: пробует частоты по очереди, сам возвращает прежнюю
+    .\refresh-rate.ps1 -Probe -To 100 -Seconds 15
+    .\refresh-rate.ps1 -Probe -Rates 66,75,91
     .\refresh-rate.ps1 -Shortcut             # ярлык «Герцовка» на рабочем столе, горячие клавиши Ctrl+Alt+H
     .\refresh-rate.ps1 -RemoveShortcut       # удалить ярлык
+
+  Подбор (-Probe). Каждая частота включается временно (в реестр не пишется). Нажмите Y (или Enter), если картинка
+  нормальная, N или Esc, если нет. Если ничего не нажать за -Seconds секунд (по умолчанию 10), частота считается
+  плохой и прежняя возвращается сама: это как раз случай чёрного экрана. Результат сохраняется в
+  %LOCALAPPDATA%\minibook-refresh-good.json, и тогда -Toggle без -A и -B переключает между наименьшей и
+  наибольшей из «хороших». По умолчанию пробуются частоты не выше -To (115). Проверку после сна скрипт не делает:
+  усыпите ноутбук и проверьте сами (см. docs/13-refresh-rate.md).
 
   Откат: -Set с прежним значением. Что менять скрипт не умеет: разрешение, масштаб, поворот.
 #>
@@ -26,7 +36,11 @@ param(
     [int]$B = 0,
     [switch]$Shortcut,
     [switch]$RemoveShortcut,
-    [string]$Hotkey = 'CTRL+ALT+H'
+    [string]$Hotkey = 'CTRL+ALT+H',
+    [switch]$Probe,
+    [int[]]$Rates,
+    [int]$To = 115,
+    [int]$Seconds = 10
 )
 $ErrorActionPreference = 'Stop'
 $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Герцовка.lnk'
@@ -80,12 +94,13 @@ public class MbRefresh {
             if (dm.PelsWidth == now.PelsWidth && dm.PelsHeight == now.PelsHeight && !list.Contains((int)dm.Frequency)) list.Add((int)dm.Frequency);
         list.Sort(); return list.ToArray();
     }
-    public static int Apply(int hz) {
+    // persist = false: только на время, в реестр не пишется (так безопаснее при подборе)
+    public static int Apply(int hz, bool persist) {
         DevMode dm = Empty();
         if (!EnumDisplaySettingsW(null, -1, ref dm)) return -1;
         dm.Frequency = (uint)hz;
         dm.Fields = 0x400000 | 0x80000 | 0x100000;      // частота и разрешение; поворот и положение не трогаем
-        return ChangeDisplaySettingsExW(null, ref dm, IntPtr.Zero, 1, IntPtr.Zero);   // 1 = запомнить для этого пользователя
+        return ChangeDisplaySettingsExW(null, ref dm, IntPtr.Zero, persist ? 1u : 0u, IntPtr.Zero);   // 1 = запомнить для этого пользователя
     }
 }
 '@
@@ -97,17 +112,58 @@ if (-not $rates) { throw 'Не удалось получить список ча
 function Set-Rate([int]$hz) {
     if ($rates -notcontains $hz) { throw "Частоты $hz Гц нет в списке: $($rates -join ', ')" }
     if ($hz -eq [MbRefresh]::Current()) { Write-Host "Уже $hz Гц."; return }
-    $rc = [MbRefresh]::Apply($hz)
+    $rc = [MbRefresh]::Apply($hz, $true)
     if ($rc -ne 0) { throw "Windows не приняла $hz Гц (код $rc)." }
     Write-Host "Частота: $hz Гц."
 }
 
+$goodFile = Join-Path $env:LOCALAPPDATA 'minibook-refresh-good.json'
+function Get-Good {
+    if (-not (Test-Path $goodFile)) { return @() }
+    try { @((Get-Content $goodFile -Raw | ConvertFrom-Json).Good | Where-Object { $rates -contains $_ }) } catch { @() }
+}
+
+if ($Probe) {
+    $orig = $now
+    $list = if ($Rates) { @($Rates | Sort-Object -Unique) } else { @($rates | Where-Object { $_ -le $To }) }
+    $good = @(); $bad = @()
+    Write-Host ("Подбор частоты. Сейчас {0} Гц. Y или Enter: нормально. N или Esc: плохо. Без нажатия через {1} с частота считается плохой." -f $orig, $Seconds)
+    try { [void][Console]::KeyAvailable } catch { throw 'Нужно обычное окно PowerShell, а не ISE или перенаправленный ввод.' }
+    foreach ($hz in $list) {
+        if ($rates -notcontains $hz) { Write-Host "$hz Гц: такой частоты нет в списке, пропускаю."; continue }
+        Write-Host -NoNewline ("{0} Гц ... " -f $hz)
+        if ([MbRefresh]::Apply($hz, $false) -ne 0) { Write-Host 'Windows не приняла.'; $bad += $hz; continue }
+        $verdict = $null
+        $until = (Get-Date).AddSeconds($Seconds)
+        while ((Get-Date) -lt $until -and $null -eq $verdict) {
+            Start-Sleep -Milliseconds 100
+            if ([Console]::KeyAvailable) {
+                $k = [Console]::ReadKey($true)
+                # 'н' и 'т' это те же клавиши Y и N в русской раскладке
+                if ($k.Key -eq 'Enter' -or "$($k.KeyChar)".ToLower() -in 'y', 'н') { $verdict = $true }
+                elseif ($k.Key -eq 'Escape' -or "$($k.KeyChar)".ToLower() -in 'n', 'т') { $verdict = $false }
+            }
+        }
+        if ($verdict) { Write-Host 'хорошо'; $good += $hz } else { Write-Host 'плохо или нет ответа'; $bad += $hz }
+        [void][MbRefresh]::Apply($orig, $false)
+        Start-Sleep -Milliseconds 700
+    }
+    [void][MbRefresh]::Apply($orig, $false)
+    @{ Date = (Get-Date).ToString('s'); Good = $good; Bad = $bad } | ConvertTo-Json | Set-Content $goodFile -Encoding UTF8
+    Write-Host ("Хорошие: {0}" -f $(if ($good) { $good -join ', ' } else { 'нет' }))
+    Write-Host ("Плохие: {0}" -f $(if ($bad) { $bad -join ', ' } else { 'нет' }))
+    Write-Host "Сохранено: $goodFile. Теперь усыпите ноутбук и проверьте хорошие частоты после пробуждения: часть частот вылетает именно после сна."
+    return
+}
 if ($Set -gt 0) { Set-Rate $Set; return }
 if ($Toggle) {
-    if ($A -le 0) { $A = $rates[0] }
-    if ($B -le 0) { $B = $rates[-1] }
+    $g = Get-Good
+    if ($A -le 0) { $A = if ($g.Count -ge 2) { ($g | Measure-Object -Minimum).Minimum } else { $rates[0] } }
+    if ($B -le 0) { $B = if ($g.Count -ge 2) { ($g | Measure-Object -Maximum).Maximum } else { $rates[-1] } }
     Set-Rate $(if ($now -eq $B) { $A } else { $B })
     return
 }
 # по умолчанию показать
 Write-Output ("Сейчас: {0} Гц. Доступно: {1}" -f $now, ($rates -join ', '))
+$g = Get-Good
+if ($g.Count) { Write-Output ("Хорошие по результатам подбора: {0}" -f ($g -join ', ')) }

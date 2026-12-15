@@ -56,7 +56,7 @@
 | Режимы, потолок частоты, турбо-буст, ядра | Работает | [шаг 10](docs/10-charge-limit.md#меню) |
 | Лимиты мощности PL1/PL2 | Частично | [шаг 10](docs/10-charge-limit.md#лимиты-мощности), [шаг 5](docs/05-power-limits-throttlestop.md) |
 | Управление кулером | Работает: проценты. Не проверено: обороты | [шаг 10](docs/10-charge-limit.md#кулер) |
-| Переключение частоты экрана (герцовки) | Работает | [шаг 10](docs/10-charge-limit.md#меню), [отдельный скрипт](docs/12-how-it-works.md#refresh-rateps1) |
+| Переключение частоты экрана (герцовки) | Работает | [шаг 13](docs/13-refresh-rate.md) |
 | Разблокировка BIOS из Windows | Работает | [шаг 1](docs/01-bios-unlock.md) |
 | Выгрузка настроек через SCEWIN | Работает | [шаг 2](docs/02-bios-export-scewin.md) |
 | CFG Lock, Tcc Offset, Network Stack | Работает | [шаг 3](docs/03-bios-settings.md) |
@@ -83,6 +83,7 @@
 7. [Эксперимент: память 4800 MT/s](docs/07-memory-experiment.md): только для смелых.
 8. [Как всё откатить](docs/08-rollback.md).
 9. [Что ещё можно доработать под Windows](docs/09-windows-roadmap.md): список идей.
+13. [Частота обновления экрана](docs/13-refresh-rate.md): CRU, свои частоты, подбор и переключение.
 
 Справочное:
 - [Железо и прошивки этого ноутбука](docs/hardware.md).
@@ -105,7 +106,8 @@ bios/                выгрузка настроек BIOS и файлы экс
 |---|---|
 | [`tools/setup.ps1`](tools/setup.ps1) | установка и удаление всего набора |
 | [`tools/minibook-tray.ps1`](tools/minibook-tray.ps1) | значок в трее: лимит заряда, питание, кулер, экран |
-| [`tools/refresh-rate.ps1`](tools/refresh-rate.ps1) | частота экрана: список, установка, переключатель, ярлык |
+| [`tools/refresh-rate.ps1`](tools/refresh-rate.ps1) | частота экрана: список, установка, переключатель, ярлык, подбор с откатом |
+| [`tools/cru-edid-profile.ps1`](tools/cru-edid-profile.ps1) | создаёт EDID с дополнительными частотами для CRU (ничего не меняет в системе) |
 | [`tools/throttlestop-setup.ps1`](tools/throttlestop-setup.ps1) | автозапуск ThrottleStop и проверка, что напряжение применилось |
 | [`tools/learn-test.ps1`](tools/learn-test.ps1) | проба разряда от сети |
 | [`tools/bios-undervolt.ps1`](tools/bios-undervolt.ps1) | настройки андервольта в BIOS (**опасно**) |
