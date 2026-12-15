@@ -28,22 +28,19 @@ param(
     [switch]$Uninstall,
     [switch]$Stop,
     [switch]$NoWatchdog,
-    [switch]$Task,            # ставит планировщик: запуск без лишних окон
+    [switch]$Task,            # служебный: запуск из планировщика, без лишних окон
+    [switch]$FromLogon,       # служебный: запуск задачей «при входе»
+    [switch]$FromWatchdog,    # служебный: запуск сторожем
     [string]$Module = "$PSScriptRoot\LpcIO.bin"
 )
 # =====  1. Автозапуск: задача планировщика "MiniBook charge limit"  =====
 $ErrorActionPreference = 'Stop'
-$taskName = 'MiniBook charge limit'
+$taskName = 'MiniBook charge limit'                 # запуск при входе в Windows
+$watchName = 'MiniBook charge limit watchdog'       # сторож: раз в 5 минут поднимает значок, если он упал
 $mutexName = 'Global\MiniBookChargeLimit'          # занят, пока значок работает
 $stopName = 'Global\MiniBookChargeLimitStop'       # сигнал «выйди сам и верни всё на место»
 $stopMark = Join-Path $env:LOCALAPPDATA 'minibook-limit.stopped'
 $failMark = Join-Path $env:LOCALAPPDATA 'minibook-limit.failed'
-# идентификатор текущего входа в Windows: после выхода из учётной записи он другой
-$session = [string]([Security.Principal.WindowsIdentity]::GetCurrent().Groups |
-    Where-Object { $_.Value -like 'S-1-5-5-*' } | Select-Object -First 1).Value
-function Test-Mark([string]$file) {
-    [bool]($session -and (Test-Path $file) -and ([string](Get-Content $file -Raw)).Trim() -eq $session)
-}
 # $true, если мьютекс освободился за отведённое время, то есть значок больше не работает
 function Wait-Free([int]$ms) {
     $m = New-Object System.Threading.Mutex($false, $mutexName)
@@ -59,6 +56,7 @@ function Stop-Running {
         [void]$e.Set(); $e.Dispose()
         if (Wait-Free 20000) { return $true }
     } catch { }        # значок не запущен или это старая версия без сигнала
+    Stop-ScheduledTask -TaskName $watchName -ErrorAction SilentlyContinue
     Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Wait-Free 5000
 }
@@ -66,26 +64,27 @@ function Test-Autostart {
     $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     [bool]($t -and $t.Actions[0].Arguments -like "*$PSCommandPath*")
 }
-function Register-Autostart([bool]$watchdog = $true) {
+# Две задачи: при входе (сбрасывает метку «вышли из меню») и сторож (метку уважает).
+# Метка нужна, чтобы после «Выход» из меню сторож не возвращал значок до следующего входа в Windows.
+function Register-Autostart([bool]$withWatchdog = $true) {
     $user = "$env:USERDOMAIN\$env:USERNAME"
-    $arg = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Task' -f $PSCommandPath
-    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
-    $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
     $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
     $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
-        -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-    $triggers = @($logon)
-    if ($watchdog) {
-        # пока значок жив, IgnoreNew не даёт запустить второй экземпляр
-        $triggers += New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
-    }
+        -ExecutionTimeLimit ([TimeSpan]::Zero)
+    $argBase = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Task' -f $PSCommandPath
+    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "$argBase -FromLogon"
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
+    Register-ScheduledTask -TaskName $taskName -Action $a -Trigger $logon -Principal $p -Settings $s -Force | Out-Null
+    Unregister-ScheduledTask -TaskName $watchName -Confirm:$false -ErrorAction SilentlyContinue
+    if (-not $withWatchdog) { return }
     try {
-        Register-ScheduledTask -TaskName $taskName -Action $a -Trigger $triggers -Principal $p -Settings $s -Force | Out-Null
-    } catch {
-        if (-not $watchdog) { throw }
-        Write-Warning "Сторож не создался ($($_.Exception.Message)). Ставлю только запуск при входе."
-        Register-ScheduledTask -TaskName $taskName -Action $a -Trigger $logon -Principal $p -Settings $s -Force | Out-Null
-    }
+        $a2 = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "$argBase -FromWatchdog"
+        $every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
+        Register-ScheduledTask -TaskName $watchName -Action $a2 -Trigger $every -Principal $p -Settings $s -Force | Out-Null
+    } catch { Write-Warning "Сторож не создался ($($_.Exception.Message)). Работает только запуск при входе." }
+}
+function Remove-Autostart {
+    foreach ($n in $taskName, $watchName) { Unregister-ScheduledTask -TaskName $n -Confirm:$false -ErrorAction SilentlyContinue }
 }
 if ($Stop) {
     if (Stop-Running) { Write-Host 'Значок остановлен.'; return }
@@ -93,7 +92,7 @@ if ($Stop) {
 }
 if ($Uninstall) {
     if (-not (Stop-Running)) { Write-Warning 'Значок не отвечает. Выйдите из него через меню и повторите.'; exit 1 }
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Autostart
     Remove-Item $stopMark, $failMark -ErrorAction SilentlyContinue
     Write-Host 'Автозапуск удалён.'; return
 }
@@ -104,9 +103,9 @@ if ($Install) {
     Start-ScheduledTask -TaskName $taskName
     Write-Host 'Автозапуск установлен, значок запущен. Папку со скриптом не перемещайте.'; return
 }
-# после «Выход» сторож не поднимает значок до следующего входа в Windows
-if ($Task -and (Test-Mark $stopMark)) { return }
-Remove-Item $stopMark -ErrorAction SilentlyContinue
+# Метка «вышли из меню»: её ставит пункт «Выход», сбрасывает вход в Windows или ручной запуск, уважает сторож
+if ($FromWatchdog) { if (Test-Path $stopMark) { return } }
+else { Remove-Item $stopMark, $failMark -ErrorAction SilentlyContinue }
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
 Add-Type -TypeDefinition @'
@@ -737,8 +736,8 @@ try {
 } catch {
     $engine.Log("Не запустился: $($_.Exception.Message)")
     # сторож повторяет попытки, поэтому окно показываем один раз за вход
-    if (-not ($Task -and (Test-Mark $failMark))) {
-        if ($session) { Set-Content $failMark $session }
+    if (-not ($FromWatchdog -and (Test-Path $failMark))) {
+        Set-Content $failMark (Get-Date).ToString('s')
         [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MiniBook: лимит не запущен')
     }
     return
@@ -1172,7 +1171,7 @@ $profileMenu.add_DropDownOpening({
 [void]$menu.Items.Add('-')
 $autoItem = Add-Item $menu.Items 'Запускать при входе в Windows' $null {
     try {
-        if (Test-Autostart) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
+        if (Test-Autostart) { Remove-Autostart }
         else { Register-Autostart }
         $script:autostart = Test-Autostart
     } catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MiniBook') }
@@ -1180,7 +1179,7 @@ $autoItem = Add-Item $menu.Items 'Запускать при входе в Window
 [void](Add-Item $menu.Items 'Открыть лог' $null { Start-Process notepad.exe $engine.LogFile })
 [void]$menu.Items.Add('-')
 [void](Add-Item $menu.Items 'Выход' $null {
-    if ($session) { Set-Content $stopMark $session }
+    Set-Content $stopMark (Get-Date).ToString('s')
     [Windows.Forms.Application]::ExitThread()
 })
 $icon.ContextMenuStrip = $menu

@@ -12,7 +12,7 @@
        Если значок запускали раньше, снимок содержит уже изменённые им значения.
     5. Копирует файлы в C:\Program Files\MiniBook (туда обычный пользователь писать не может: задача идёт с
        высшими правами, поэтому запускать её из папки пользователя нельзя).
-    6. Создаёт задачу планировщика «MiniBook charge limit» (запуск при входе плюс сторож раз в 5 минут) и запускает значок.
+    6. Создаёт две задачи планировщика: «MiniBook charge limit» (запуск при входе) и «MiniBook charge limit watchdog» (сторож раз в 5 минут) и запускает значок.
 
   Что делает -Uninstall:
     остановка значка (он сам возвращает EC и кулер), удаление задач, возврат настроек из снимка, удаление ярлыка
@@ -49,7 +49,7 @@ $modulesSha = '43608cb89bc84247fef1368a139013f7d043e17db6d6c8dfc9b46bf0905a81f4'
 $files = @('minibook-tray.ps1', 'refresh-rate.ps1', 'throttlestop-setup.ps1', 'LpcIO.bin', 'IntelMSR.bin')
 $userFiles = @('minibook-limit.json', 'minibook-limit.log', 'minibook-limit.log.old', 'minibook-limit.stopped',
     'minibook-limit.failed', 'minibook-runtime.csv', 'minibook-undervolt.pending', 'minibook-throttlestop.log', 'minibook-backup.json')
-$tasks = @('MiniBook charge limit', 'MiniBook ThrottleStop')
+$tasks = @('MiniBook charge limit', 'MiniBook charge limit watchdog', 'MiniBook ThrottleStop')
 # параметры питания, которые меняет значок: подраздел, псевдоним
 # подраздел, псевдоним для powercfg (запись), GUID подраздела и настройки (чтение через powrprof, без разбора текста powercfg)
 $settings = @(
@@ -226,9 +226,9 @@ if ($Uninstall) {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tray -Uninstall
         if ($LASTEXITCODE) { throw 'Значок не остановился. Выйдите из него через меню трея и повторите: удаление не продолжено, чтобы не оставить EC в подменённом состоянии.' }
     } else {
-        foreach ($t in $tasks[0]) { Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
+        foreach ($t in $tasks[0..1]) { Unregister-ScheduledTask -TaskName $t -Confirm:$false -ErrorAction SilentlyContinue }
     }
-    Unregister-ScheduledTask -TaskName $tasks[1] -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $tasks[2] -Confirm:$false -ErrorAction SilentlyContinue
     if (-not $KeepSettings) { Restore-Backup }
     Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Герцовка.lnk') -ErrorAction SilentlyContinue
     foreach ($f in $files) { Remove-Item (Join-Path $Dir $f) -ErrorAction SilentlyContinue }
