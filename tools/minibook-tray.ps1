@@ -961,7 +961,8 @@ foreach ($v in 100, 75, 50, 25) {
 }
 $cores[3].ForeColor = [Drawing.Color]::Red
 [void](Add-Item $cpuMenu.DropDownItems 'Лимит мощности PL1 / PL2...' $null { Show-Power })
-[void](Add-Item $cpuMenu.DropDownItems 'Андервольт...' $null { Show-Undervolt })
+# пункт «Андервольт...» убран из меню: на этом ноутбуке процессор смещение из Windows не принимает.
+# Код окна (раздел 9) оставлен на случай, если путь через BIOS заработает; чтобы вернуть пункт: Add-Item $cpuMenu.DropDownItems 'Андервольт...' $null { Show-Undervolt }
 $cpuMenu.add_DropDownOpening({
     try {
         $turbo.Checked = (Get-Setting 'PERFBOOSTMODE') -ne 0
@@ -1836,9 +1837,7 @@ try {
     $timer.Start()
     Show-Hud
     if ($st.StayAwake) { Set-Stay $true }
-    if ($st.UvStart -and [int]$st.Uv -lt 0) {
-        try { Set-Undervolt ([int]$st.Uv) } catch { $engine.Log("Андервольт при запуске: $($_.Exception.Message)") }
-    }
+    # автоприменение андервольта при запуске отключено вместе с пунктом меню
     $script:autostart = Test-Autostart
     if (-not $script:autostart) {
         $icon.ShowBalloonTip(7000, 'MiniBook', 'Автозапуск выключен. Включить: меню значка, «Запускать при входе в Windows».', 'Info')
