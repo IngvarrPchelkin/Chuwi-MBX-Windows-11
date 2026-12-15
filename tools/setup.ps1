@@ -51,10 +51,17 @@ $userFiles = @('minibook-limit.json', 'minibook-limit.log', 'minibook-limit.log.
     'minibook-limit.failed', 'minibook-runtime.csv', 'minibook-undervolt.pending', 'minibook-throttlestop.log', 'minibook-backup.json')
 $tasks = @('MiniBook charge limit', 'MiniBook ThrottleStop')
 # параметры питания, которые меняет значок: подраздел, псевдоним
+# подраздел, псевдоним для powercfg (запись), GUID подраздела и настройки (чтение через powrprof, без разбора текста powercfg)
 $settings = @(
-    @('SUB_PROCESSOR', 'PROCTHROTTLEMAX'), @('SUB_PROCESSOR', 'PROCTHROTTLEMIN'), @('SUB_PROCESSOR', 'PROCFREQMAX'),
-    @('SUB_PROCESSOR', 'PERFBOOSTMODE'), @('SUB_PROCESSOR', 'PERFEPP'), @('SUB_PROCESSOR', 'CPMAXCORES'),
-    @('SUB_PROCESSOR', 'CPMINCORES'), @('SUB_BUTTONS', 'LIDACTION'), @('SUB_VIDEO', 'VIDEONORMALLEVEL'))
+    @('SUB_PROCESSOR', 'PROCTHROTTLEMAX', '54533251-82be-4824-96c1-47b60b740d00', 'bc5038f7-23e0-4960-96da-33abaf5935ec'),
+    @('SUB_PROCESSOR', 'PROCTHROTTLEMIN', '54533251-82be-4824-96c1-47b60b740d00', '893dee8e-2bef-41e0-89c6-b55d0929964c'),
+    @('SUB_PROCESSOR', 'PROCFREQMAX', '54533251-82be-4824-96c1-47b60b740d00', '75b0ae3f-bce0-45a7-8c89-c9611c25e100'),
+    @('SUB_PROCESSOR', 'PERFBOOSTMODE', '54533251-82be-4824-96c1-47b60b740d00', 'be337238-0d82-4146-a960-4f3749d470c7'),
+    @('SUB_PROCESSOR', 'PERFEPP', '54533251-82be-4824-96c1-47b60b740d00', '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'),
+    @('SUB_PROCESSOR', 'CPMAXCORES', '54533251-82be-4824-96c1-47b60b740d00', 'ea062031-0e34-4ff1-9b6d-eb1059334028'),
+    @('SUB_PROCESSOR', 'CPMINCORES', '54533251-82be-4824-96c1-47b60b740d00', '0cc5b647-c1df-4637-891a-dec35c318583'),
+    @('SUB_BUTTONS', 'LIDACTION', '4f971e89-eebd-4455-a8de-9e59040e7347', '5ca83367-6e45-459f-a27b-476b1d01c936'),
+    @('SUB_VIDEO', 'VIDEONORMALLEVEL', '7516b95f-f776-4464-8c53-06167f40cc99', 'aded5e82-b909-4619-9949-f5d71dac0bcb'))
 
 function Say([string]$t) { Write-Host $t }
 function Confirm-Step([string]$q) {
@@ -67,6 +74,22 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public class MbOverlay {
+    [DllImport("powrprof.dll")] static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr guid);
+    [DllImport("powrprof.dll")] static extern uint PowerReadACValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, out uint value);
+    [DllImport("powrprof.dll")] static extern uint PowerReadDCValueIndex(IntPtr root, ref Guid scheme, ref Guid sub, ref Guid setting, out uint value);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+    // значение настройки активной схемы, -1 если не прочиталось
+    public static long Value(string sub, string setting, bool ac) {
+        IntPtr p;
+        if (PowerGetActiveScheme(IntPtr.Zero, out p) != 0) return -1;
+        Guid scheme = (Guid)Marshal.PtrToStructure(p, typeof(Guid));
+        LocalFree(p);
+        Guid a = new Guid(sub), b = new Guid(setting);
+        uint v;
+        uint rc = ac ? PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref a, ref b, out v)
+                     : PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref a, ref b, out v);
+        return rc == 0 ? (long)v : -1;
+    }
     [DllImport("powrprof.dll")] static extern uint PowerGetEffectiveOverlayScheme(out Guid g);
     [DllImport("powrprof.dll")] static extern uint PowerSetActiveOverlayScheme(Guid g);
     public static string Get() { Guid g; return PowerGetEffectiveOverlayScheme(out g) == 0 ? g.ToString() : ""; }
@@ -74,22 +97,26 @@ public class MbOverlay {
 }
 '@
 
-# значения в powercfg выводятся по-разному на разных языках, поэтому берём два последних числа 0x........ (сеть, батарея)
-function Get-Index([string]$sub, [string]$alias) {
-    $out = powercfg /query SCHEME_CURRENT $sub $alias 2>&1 | Out-String
-    $m = [regex]::Matches($out, '0x[0-9a-fA-F]{8}')
-    if ($m.Count -lt 2) { return $null }
-    @{ Ac = [Convert]::ToInt64($m[$m.Count - 2].Value, 16); Dc = [Convert]::ToInt64($m[$m.Count - 1].Value, 16) }
+function Get-Index([string]$subGuid, [string]$settingGuid) {
+    $ac = [MbOverlay]::Value($subGuid, $settingGuid, $true)
+    $dc = [MbOverlay]::Value($subGuid, $settingGuid, $false)
+    if ($ac -lt 0 -or $dc -lt 0) { return $null }
+    @{ Ac = $ac; Dc = $dc }
 }
 function Get-Hz {
     $r = & (Join-Path $here 'refresh-rate.ps1') 2>&1 | Out-String
     if ($r -match 'Сейчас:\s*(\d+)') { [int]$Matches[1] } else { 0 }
 }
 function Save-Backup {
-    if (Test-Path $backup) { Say 'Снимок настроек уже есть, не перезаписываю.'; return }
-    $snap = @{ Date = (Get-Date).ToString('s'); Overlay = [MbOverlay]::Get(); Hz = Get-Hz; Values = @{} }
+    if (Test-Path $backup) {
+        $old = $null
+        try { $old = Get-Content $backup -Raw | ConvertFrom-Json } catch { }
+        if ($old -and $old.Version -ge 2) { Say 'Снимок настроек уже есть, не перезаписываю.'; return }
+        Say 'Прежний снимок неполный (первая версия установщика), делаю заново.'
+    }
+    $snap = @{ Version = 2; Date = (Get-Date).ToString('s'); Overlay = [MbOverlay]::Get(); Hz = Get-Hz; Values = @{} }
     foreach ($s in $settings) {
-        $v = Get-Index $s[0] $s[1]
+        $v = Get-Index $s[2] $s[3]
         if ($v) { $snap.Values["$($s[0])/$($s[1])"] = $v } else { Say "  не удалось прочитать $($s[1]), он не будет восстановлен" }
     }
     $snap | ConvertTo-Json -Depth 4 | Set-Content $backup -Encoding UTF8

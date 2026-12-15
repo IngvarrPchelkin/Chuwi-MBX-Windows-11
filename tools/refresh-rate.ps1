@@ -110,4 +110,4 @@ if ($Toggle) {
     return
 }
 # по умолчанию показать
-Write-Host ("Сейчас: {0} Гц. Доступно: {1}" -f $now, ($rates -join ', '))
+Write-Output ("Сейчас: {0} Гц. Доступно: {1}" -f $now, ($rates -join ', '))

@@ -33,7 +33,7 @@ param(
 )
 # =====  1. Автозапуск: задача планировщика "MiniBook charge limit"  =====
 $ErrorActionPreference = 'Stop'
-$task = 'MiniBook charge limit'
+$taskName = 'MiniBook charge limit'
 $mutexName = 'Global\MiniBookChargeLimit'          # занят, пока значок работает
 $stopName = 'Global\MiniBookChargeLimitStop'       # сигнал «выйди сам и верни всё на место»
 $stopMark = Join-Path $env:LOCALAPPDATA 'minibook-limit.stopped'
@@ -59,11 +59,11 @@ function Stop-Running {
         [void]$e.Set(); $e.Dispose()
         if (Wait-Free 20000) { return $true }
     } catch { }        # значок не запущен или это старая версия без сигнала
-    Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     Wait-Free 5000
 }
 function Test-Autostart {
-    $t = Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     [bool]($t -and $t.Actions[0].Arguments -like "*$PSCommandPath*")
 }
 function Register-Autostart([bool]$watchdog = $true) {
@@ -80,11 +80,11 @@ function Register-Autostart([bool]$watchdog = $true) {
         $triggers += New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
     }
     try {
-        Register-ScheduledTask -TaskName $task -Action $a -Trigger $triggers -Principal $p -Settings $s -Force | Out-Null
+        Register-ScheduledTask -TaskName $taskName -Action $a -Trigger $triggers -Principal $p -Settings $s -Force | Out-Null
     } catch {
         if (-not $watchdog) { throw }
         Write-Warning "Сторож не создался ($($_.Exception.Message)). Ставлю только запуск при входе."
-        Register-ScheduledTask -TaskName $task -Action $a -Trigger $logon -Principal $p -Settings $s -Force | Out-Null
+        Register-ScheduledTask -TaskName $taskName -Action $a -Trigger $logon -Principal $p -Settings $s -Force | Out-Null
     }
 }
 if ($Stop) {
@@ -93,7 +93,7 @@ if ($Stop) {
 }
 if ($Uninstall) {
     if (-not (Stop-Running)) { Write-Warning 'Значок не отвечает. Выйдите из него через меню и повторите.'; exit 1 }
-    Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
     Remove-Item $stopMark, $failMark -ErrorAction SilentlyContinue
     Write-Host 'Автозапуск удалён.'; return
 }
@@ -101,7 +101,7 @@ if ($Install) {
     if (-not (Stop-Running)) { Write-Warning 'Значок не отвечает. Выйдите из него через меню и повторите.'; exit 1 }
     Remove-Item $stopMark, $failMark -ErrorAction SilentlyContinue
     Register-Autostart (-not $NoWatchdog)
-    Start-ScheduledTask -TaskName $task
+    Start-ScheduledTask -TaskName $taskName
     Write-Host 'Автозапуск установлен, значок запущен. Папку со скриптом не перемещайте.'; return
 }
 # после «Выход» сторож не поднимает значок до следующего входа в Windows
@@ -1171,7 +1171,7 @@ $profileMenu.add_DropDownOpening({
 [void]$menu.Items.Add('-')
 $autoItem = Add-Item $menu.Items 'Запускать при входе в Windows' $null {
     try {
-        if (Test-Autostart) { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+        if (Test-Autostart) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
         else { Register-Autostart }
         $script:autostart = Test-Autostart
     } catch { [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'MiniBook') }
