@@ -2,7 +2,7 @@
 
 **Модель:** CHUWI MiniBook X N150 · **BIOS:** DNN20A V2.51 · **ОС:** Windows 11 · **Лицензия:** [MIT](LICENSE)
 
-> **!!! Чистый вайбкодинг от beZZard-the-human, основная работа проведена Claude AI и прочими AI !!!**
+> ** Чистый вайбкодинг от beZZard-the-human, основная работа проведена Claude AI и прочими AI **
 
 <img width="367" height="130" alt="{5794E146-6C8C-4E69-BB95-BFEAD7B1A63E}" src="https://github.com/user-attachments/assets/ea30a40a-d59c-470f-8e80-08f3e0e86cb4" />
 
