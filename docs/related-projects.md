@@ -13,7 +13,7 @@
 | [petitstrawberry/minibook-support](https://github.com/petitstrawberry/minibook-support) | Linux: демоны планшетного режима, клавиатуры и тачпада | идея для Linux-версии |
 | [knoopx/nix-chuwi-minibook-x](https://github.com/knoopx/nix-chuwi-minibook-x) | NixOS: матрицы установки датчика (N150 и N100), автоповорот | автор считает устаревшим; матрицы пригодятся для Linux |
 | [THEDEVIOUS1/CHUWI-MINIBOOK-HACKINTOSH](https://github.com/THEDEVIOUS1/CHUWI-MINIBOOK-HACKINTOSH) | macOS на старом MiniBook: патч кулера, DVMT, BIOS-мод | другая модель, значения не переносить; образ BIOS не прошивать |
-| [Гист kyryl-bogach](https://gist.github.com/kyryl-bogach/86eac430c4135ae6b200c6467da081a4) | не просмотрен | доступ закрыт, требует проверки |
+| [Гист kyryl-bogach](https://gist.github.com/kyryl-bogach/86eac430c4135ae6b200c6467da081a4) | Linux (Omarchy): два акселерометра через udev, угол раскрытия, отключение клавиатуры и тачпада программно, автоповорот, портретный экран при загрузке | материал для Linux-версии; на Linux планшетный режим считается программой, а не прошивкой; подтверждает портретную панель 1200×1920 |
 | [codingdave/MiniBookX](https://github.com/codingdave/MiniBookX) | правила udev для датчика, поворот GRUB и консоли | только Linux; для Windows ничего нет |
 | [ArchWiki: MiniBook X (2023)](https://wiki.archlinux.org/title/Chuwi_MiniBook_X_(2023)) | известные проблемы Linux | страница не открылась (защита сайта), не просмотрено |
 | [Qubes HCL: MiniBook X N150](https://forum.qubes-os.org/t/hcl-chuwi-minibook-x-n150/40879) | отчёт о совместимости | подтверждает BIOS DNN20A V2.51 и рабочий S3 на Linux; про Windows ничего |
