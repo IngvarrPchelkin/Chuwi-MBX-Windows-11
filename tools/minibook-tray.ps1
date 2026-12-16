@@ -754,7 +754,7 @@ Remove-Item $failMark -ErrorAction SilentlyContinue
 $st = @{ Limit = 80; Start = 0; Icon = 'ring'; HzAc = 0; HzDc = 0; BrightDc = 0; Pl1 = 0; Pl2 = 0
     Hud = $false; HudX = 40; HudY = 40; Calib = 0; HzSplit = $false; HzOne = 0; StayAwake = $false
     FanMode = 0; FanValue = 50; HudFields = 'temp,power,freq,fan,battery'; ChartFields = 'temp,power,rpm,battery'
-    Profiles = @(); LidBefore = -1; Discharge = $false; Uv = 0; UvStart = $false }
+    Profiles = @(); LidBefore = -1; Discharge = $true; Uv = 0; UvStart = $false }
 if (Test-Path $cfg) {
     try {
         $json = Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -1346,9 +1346,10 @@ function Update-Icon {
     $green = if ($light -eq 1) { [Drawing.Color]::FromArgb(20, 140, 50) } else { [Drawing.Color]::FromArgb(124, 230, 134) }
     $orange = if ($light -eq 1) { [Drawing.Color]::FromArgb(205, 105, 0) } else { [Drawing.Color]::FromArgb(255, 163, 26) }
     $red = [Drawing.Color]::FromArgb(230, 60, 60)
-    # заряжается - зелёный, лимит - оранжевый, батарея - цвет текста, мало или ошибка - красный
+    # заряжается - зелёный, лимит - оранжевый, батарея - цвет текста, мало, ошибка или разряд от сети выше лимита - красный
     $color = $ink
     if ($engine.Error -or $engine.Real -lt 1) { $color = $red }
+    elseif ($engine.Plugged -and $engine.Discharging) { $color = $red }
     elseif ($engine.Holding) { $color = $orange }
     elseif ($engine.Plugged) { $color = $green }
     elseif ($engine.Real -le 20) { $color = $red }
