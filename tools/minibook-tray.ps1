@@ -397,7 +397,7 @@ public class MbEngine {
     }
 
     // Держит "100 %" для EC и настоящий остаток для Windows
-    int ticks, samples, leaks;
+    int ticks, samples, leaks, asks;
 
     void Hold(int[] addr, int ms) {
         int full = Read(0x0488) | (Read(0x0489) << 8);
@@ -417,7 +417,11 @@ public class MbEngine {
                 // замер: идёт ли заряд, пока мы его держим
                 if (++ticks % 8 == 0) {
                     samples++;
-                    if (Word(0x0584) != 0) { leaks++; if (leaks <= 5 || leaks % 100 == 0) Log("Заряд идёт при удержании (" + leaks + "): " + State()); }
+                    // заряд считаем только если ток есть и в чипе (0x0594); одно лишь «задание» тока в регистре EC (0x0584)
+                    // без тока в чипе заряда не даёт: так бывает сразу после перезагрузки или входа в разряд
+                    int asked = Word(0x0584);
+                    if (asked != 0 && Word(0x0594) != 0) { leaks++; if (leaks <= 5 || leaks % 100 == 0) Log("Заряд идёт при удержании (" + leaks + "): " + State()); }
+                    else if (asked != 0) { asks++; if (asks <= 2 || asks % 500 == 0) Log("EC просит ток, но в чипе 0, заряда нет (" + asks + "): " + State()); }
                 }
                 if (ticks % 2 == 1) FanApply();      // чаще, чтобы перехватывать смену ШИМ со стороны EC
                 if (Discharging) DischargeStep();
