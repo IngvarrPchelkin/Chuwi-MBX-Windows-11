@@ -46,7 +46,6 @@
 
 1. **Только Windows, BIOS не трогаем.** `minibook.ps1 -Check`, затем установка ([шаг 11](docs/11-install.md)): лимит заряда, питание, кулер. Свои частоты экрана: [шаг 13](docs/13-refresh-rate.md).
 2. **Настройки BIOS.** Подготовка и копия настроек ([00](docs/00-preparation.md)), разблокировка ([01](docs/01-bios-unlock.md)), выгрузка ([02](docs/02-bios-export-scewin.md)), настройки ([03](docs/03-bios-settings.md)), сон ([04](docs/04-sleep-s3.md)), лимиты мощности ([05](docs/05-power-limits-throttlestop.md)), проверка ([06](docs/06-verification.md)). Откат: [08](docs/08-rollback.md).
-3. **Рискованное: память и андервольт в BIOS.** Только после [копии микросхемы программатором](docs/14-flash-backup.md): [шаг 7](docs/07-memory-experiment.md), `bios-undervolt.ps1 -Offset`.
 
 ## Что даёт это руководство
 
