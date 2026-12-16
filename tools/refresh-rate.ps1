@@ -14,17 +14,21 @@
     .\refresh-rate.ps1 -Toggle               # переключить между наименьшей и наибольшей
     .\refresh-rate.ps1 -Toggle -A 60 -B 120  # переключать между 60 и 120
     .\refresh-rate.ps1 -Probe               # подбор: пробует частоты по очереди, сам возвращает прежнюю
-    .\refresh-rate.ps1 -Probe -From 30 -To 100 -Seconds 8
+    .\refresh-rate.ps1 -Probe -From 30 -To 100 -Seconds 10
+    .\refresh-rate.ps1 -Probe -Resume       # продолжить прерванный подбор
     .\refresh-rate.ps1 -Probe -Only 66,75,91
     .\refresh-rate.ps1 -Shortcut             # ярлык «Герцовка» на рабочем столе, горячие клавиши Ctrl+Alt+H
     .\refresh-rate.ps1 -RemoveShortcut       # удалить ярлык
 
-  Подбор (-Probe). Каждая частота включается временно (в реестр не пишется). Нажмите Y (или Enter), если картинка
-  нормальная, N или Esc, если нет. Если ничего не нажать за -Seconds секунд (по умолчанию 5), частота считается
-  плохой и прежняя возвращается сама: это как раз случай чёрного экрана. Результат сохраняется в
-  %LOCALAPPDATA%\MiniBook\minibook-refresh-good.json, и тогда -Toggle без -A и -B переключает между наименьшей и
-  наибольшей из «хороших». По умолчанию пробуются все частоты из списка драйвера (ограничить: -From, -To, -Only). Проверку после сна скрипт не делает:
-  усыпите ноутбук и проверьте сами (см. docs/13-refresh-rate.md).
+  Подбор (-Probe). Частоты пробуются по возрастанию, каждая включается временно (в реестр не пишется) на
+  -Seconds секунд (по умолчанию 30). Y или Enter: картинка нормальная, сразу идём дальше. N или Esc, а также молчание
+  (чёрный экран): частота плохая, сразу возвращается заводская (-Base, по умолчанию 50 Гц) и скрипт спрашивает,
+  продолжать ли. Если нет, остаётся последняя рабочая частота, бывшая до плохой (запоминается для пользователя),
+  а если рабочих не было, заводская. Результат сохраняется после каждого ответа в
+  %LOCALAPPDATA%\MiniBook\minibook-refresh-good.json; прерванный подбор продолжает -Resume. -Toggle без -A и -B
+  переключает между наименьшей и наибольшей из «хороших». По умолчанию пробуются все частоты из списка драйвера
+  (ограничить: -From, -To, -Only). Проверку после сна скрипт не делает: усыпите ноутбук и проверьте сами
+  (см. docs/13-refresh-rate.md).
 
   Откат: -Set с прежним значением. Что менять скрипт не умеет: разрешение, масштаб, поворот.
 #>
@@ -41,7 +45,9 @@ param(
     [int[]]$Only,
     [int]$From = 0,
     [int]$To = 200,
-    [int]$Seconds = 5
+    [int]$Seconds = 30,
+    [int]$Base = 50,
+    [switch]$Resume
 )
 $ErrorActionPreference = 'Stop'
 $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Герцовка.lnk'
@@ -132,36 +138,74 @@ function Get-Good {
 }
 
 if ($Probe) {
+    try { [void][Console]::KeyAvailable } catch { throw 'Нужно обычное окно PowerShell, а не ISE или перенаправленный ввод.' }
     $orig = $now
+    $factory = if ($modes -contains $Base) { $Base } else { $orig }      # заводская частота, на которую возвращаемся после плохой
     $queue = if ($Only) { @($Only | Sort-Object -Unique) } else { @($modes | Where-Object { $_ -ge $From -and $_ -le $To }) }
     $good = @(); $bad = @()
-    Write-Host ("Подбор частоты. Сейчас {0} Гц. Y или Enter: нормально. N или Esc: плохо. Без нажатия через {1} с частота считается плохой." -f $orig, $Seconds)
-    try { [void][Console]::KeyAvailable } catch { throw 'Нужно обычное окно PowerShell, а не ISE или перенаправленный ввод.' }
-    foreach ($hz in $queue) {
-        if ($modes -notcontains $hz) { Write-Host "$hz Гц: такой частоты нет в списке, пропускаю."; continue }
-        Write-Host -NoNewline ("{0} Гц ... " -f $hz)
-        if ([MbRefresh]::Apply($hz, $false) -ne 0) { Write-Host 'Windows не приняла.'; $bad += $hz; continue }
-        $verdict = $null
-        $until = (Get-Date).AddSeconds($Seconds)
-        while ((Get-Date) -lt $until -and $null -eq $verdict) {
+    if ($Resume -and (Test-Path $goodFile)) {
+        try {
+            $prev = Get-Content $goodFile -Raw | ConvertFrom-Json
+            $good = @($prev.Good | ForEach-Object { [int]$_ }); $bad = @($prev.Bad | ForEach-Object { [int]$_ })
+            $queue = @($queue | Where-Object { $good -notcontains $_ -and $bad -notcontains $_ })
+            Write-Host ('Продолжаю прежний подбор. Уже хорошие: {0}; плохие: {1}.' -f ($good -join ', '), ($bad -join ', '))
+        } catch { Write-Warning 'Прежний результат не прочитался, начинаю заново.' }
+    }
+    # ответ на вопрос: $true (Y, Enter, н), $false (N, Esc, т), $null (время вышло)
+    function Read-Verdict([int]$sec, [scriptblock]$tick) {
+        while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) }      # забыть случайные нажатия
+        $until = (Get-Date).AddSeconds($sec)
+        while ((Get-Date) -lt $until) {
             Start-Sleep -Milliseconds 100
+            if ($tick) { & $tick ([int][Math]::Ceiling(($until - (Get-Date)).TotalSeconds)) }
             if ([Console]::KeyAvailable) {
                 $k = [Console]::ReadKey($true)
                 # 'н' и 'т' это те же клавиши Y и N в русской раскладке
-                if ($k.Key -eq 'Enter' -or "$($k.KeyChar)".ToLower() -in 'y', 'н') { $verdict = $true }
-                elseif ($k.Key -eq 'Escape' -or "$($k.KeyChar)".ToLower() -in 'n', 'т') { $verdict = $false }
+                if ($k.Key -eq 'Enter' -or "$($k.KeyChar)".ToLower() -in 'y', 'н') { return $true }
+                if ($k.Key -eq 'Escape' -or "$($k.KeyChar)".ToLower() -in 'n', 'т') { return $false }
             }
         }
-        if ($verdict) { Write-Host 'хорошо'; $good += $hz } else { Write-Host 'плохо или нет ответа'; $bad += $hz }
-        [void][MbRefresh]::Apply($orig, $false)
-        Start-Sleep -Milliseconds 700
+        return $null
     }
-    [void][MbRefresh]::Apply($orig, $false)
-    @{ Date = (Get-Date).ToString('s'); Good = $good; Bad = $bad } | ConvertTo-Json | Set-Content $goodFile -Encoding UTF8
-    Write-Host ("Хорошие: {0}" -f $(if ($good) { $good -join ', ' } else { 'нет' }))
-    Write-Host ("Плохие: {0}" -f $(if ($bad) { $bad -join ', ' } else { 'нет' }))
-    Write-Host "Сохранено: $goodFile."
-    Write-Host 'Дальше: усыпите ноутбук и проверьте хорошие частоты после пробуждения (часть вылетает именно после сна).'
+    function Save-Probe {
+        @{ Date = (Get-Date).ToString('s'); Base = $factory; Good = @($good | Sort-Object -Unique); Bad = @($bad | Sort-Object -Unique) } |
+            ConvertTo-Json | Set-Content $goodFile -Encoding UTF8
+    }
+    Write-Host ("Подбор частоты. Сейчас {0} Гц, заводская {1} Гц. На каждой частоте {2} с: Y или Enter, если картинка нормальная (идём дальше сразу), N или Esc, если плохая." -f $orig, $factory, $Seconds)
+    Write-Host "Если ничего не нажать, частота считается плохой (чёрный экран). После плохой сразу возвращается $factory Гц и спрашивается, продолжать ли."
+    $lastGood = $null
+    try {
+        foreach ($hz in $queue) {
+            if ($modes -notcontains $hz) { Write-Host "$hz Гц: такой частоты нет в списке, пропускаю."; continue }
+            if ($hz -eq $factory) { Write-Host "$hz Гц: заводская, пропускаю."; continue }
+            Write-Host ("{0} Гц ... " -f $hz)
+            $verdict = $null
+            if ([MbRefresh]::Apply($hz, $false) -eq 0) {
+                $verdict = Read-Verdict $Seconds { param($left) Write-Host -NoNewline ("`r{0} Гц: осталось {1} с, Y/Enter нормально, N/Esc плохо   " -f $hz, $left) }
+                Write-Host ''
+            } else { Write-Host 'Windows не приняла.' }
+            if ($verdict) { Write-Host 'хорошо'; $good += $hz; $lastGood = $hz; Save-Probe; continue }
+            Write-Host $(if ($null -eq $verdict) { 'плохо (нет ответа или не принята)' } else { 'плохо' })
+            $bad += $hz; Save-Probe
+            [void][MbRefresh]::Apply($factory, $false)
+            Start-Sleep -Milliseconds 1500
+            Write-Host -NoNewline ("Вернул {0} Гц. Продолжить подбор следующих частот? Y/Enter: да, N/Esc: нет, оставить последнюю рабочую ({1}). " -f $factory, $(if ($lastGood) { "$lastGood Гц" } else { "нет, остаётся $factory Гц" }))
+            $again = Read-Verdict 120 $null
+            Write-Host ''
+            if ($false -eq $again -or $null -eq $again) { break }
+        }
+    } finally {
+        # что бы ни случилось (ошибка, Ctrl+C), не оставляем экран на непроверенной частоте
+        [void][MbRefresh]::Apply($(if ($lastGood) { $lastGood } else { $factory }), $false)
+    }
+    # оставляем последнюю рабочую (запоминаем для этого пользователя) или заводскую, если рабочих не нашли
+    $final = if ($lastGood) { $lastGood } else { $factory }
+    [void][MbRefresh]::Apply($final, $true)
+    Save-Probe
+    Write-Host ("Хорошие: {0}" -f $(if ($good) { ($good | Sort-Object -Unique) -join ', ' } else { 'нет' }))
+    Write-Host ("Плохие: {0}" -f $(if ($bad) { ($bad | Sort-Object -Unique) -join ', ' } else { 'нет' }))
+    Write-Host ("Сейчас оставлено: {0} Гц (вернуть заводскую: -Set {1}). Результат: {2}" -f $final, $factory, $goodFile)
+    Write-Host 'Если подбор прервался, продолжите с -Resume. Дальше: усыпите ноутбук и проверьте хорошие частоты после пробуждения (часть вылетает именно после сна).'
     Write-Host 'Итоговый файл только с нужными частотами: cru-edid-profile.ps1 -InputBin исходный.bin -SourceHz 50 -FromProbe -Choose (шаг 13).'
     return
 }
