@@ -6,8 +6,11 @@
 .DESCRIPTION
 Работает только с файлами, ничего не пишет в систему: ни реестр, ни драйвер, ни оборудование.
 Берёт прогрессивный 18-байтовый DTD 1200x1920 и клонирует его, меняя только тактовую частоту пикселей
-(тайминги по ширине и высоте не трогаются). Новые записи кладёт в свободные места базового блока или блоков CTA-861,
-при нехватке места добавляет один блок CTA-861. Диапазон частот (Range Limits) расширяет, только если новая
+(тайминги по ширине и высоте не трогаются). Итоговый файл собирается заново: прежние режимы 1200x1920 убираются, остаются
+выбранные частоты и родная (-NativeHz, по умолчанию 50; она первая, то есть предпочтительная). Режимы кладутся в свободные
+места базового блока или блоков CTA-861, при нехватке места добавляется блок CTA-861. Остальное содержимое EDID сохраняется.
+Заводской EDID этой панели содержит только заглушку 480x640, поэтому нужен файл с настоящим таймингом 1200x1920 (прежний
+профиль или выгрузка из CRU при активной подмене). Диапазон частот (Range Limits) расширяет, только если новая
 частота выходит за него. DisplayID не разбирается.
 Родная частота панели MiniBook X по таймингам из VBT: 50 Гц (клок 136887 кГц, htotal 1268, vtotal 2159).
 Формула: клок (кГц) = Гц x htotal x vtotal / 1000. Дробные частоты допустимы: -AddHz 60.5,66,80.25.
@@ -53,6 +56,8 @@ param(
     [switch]$FromProbe,
     [string]$Keep,
     [switch]$Choose,
+    [ValidateRange(30, 150)]
+    [double]$NativeHz = 50,
     [string]$OutputBin
 )
 
@@ -190,7 +195,7 @@ if ($timings.Count -eq 0) {
         if ($edid[$at] -ne 0 -or $edid[$at + 1] -ne 0) { 'DTD' } else { 'тег 0x{0:X2}' -f $edid[$at + 3] }
     }
     Write-Host ('Дескрипторы базового блока: ' + ($kinds -join ', ') + '; блоков расширения: ' + $edid[126])
-    throw 'В базовом блоке и блоках CTA нет прогрессивного DTD 1200x1920. Посмотрите активный тайминг в CRU или пришлите выгрузку.'
+    throw 'В файле нет прогрессивного DTD 1200x1920 (у заводского EDID этой панели вместо него заглушка 480x640). Нужен файл с настоящим таймингом 1200x1920: прежний профиль, выгрузка из CRU при активной подмене или .bin из поста mtrskeen.'
 }
 $generate = $PSBoundParameters.ContainsKey('AddHz') -or $Range -or $FromProbe
 if (-not $generate) {
@@ -212,10 +217,10 @@ if ($PSBoundParameters.ContainsKey('SourceHz')) {
     $matchesHz = $timings
 }
 if ($matchesHz.Count -gt 1 -and -not $PSBoundParameters.ContainsKey('SourceHz')) {
-    # в EDID уже несколько режимов (например, после прежнего профиля): берём родной 50 Гц, если он один
+    # в файле уже несколько режимов (прежний профиль): шаблоном берём родной, если он один
     $native = @($timings | Where-Object { [math]::Abs($_.ExactHz - 50) -lt 0.5 })
     if ($native.Count -eq 1) {
-        Write-Warning ('В EDID уже {0} режимов 1200x1920, это не заводской файл: старые режимы сохранятся в новом. Для чистого результата сбросьте CRU (reset-all.exe), перезагрузитесь и выгрузите заводской EDID. Исходным беру родной 50 Гц.' -f $timings.Count)
+        Write-Host ('В файле уже {0} режимов 1200x1920 (прежний профиль). Шаблоном беру родной 50 Гц, прежние режимы в новом файле будут убраны.' -f $timings.Count)
         $matchesHz = $native
     }
 }
@@ -260,16 +265,15 @@ if (@($wanted | Where-Object { $_ -gt 90 }).Count -gt 0) {
 }
 $template = $matchesHz[0]
 $pixels = [double]$template.HTotal * $template.VTotal
+# Итоговый файл собирается заново: в нём только выбранные частоты и родная (-NativeHz), прежние режимы 1200x1920 убираются.
+# Родная идёт первой: она становится предпочтительным режимом EDID.
 $plan = @()
-foreach ($hz in ($wanted | Sort-Object -Unique)) {
+$ordered = @($NativeHz) + @($wanted | Where-Object { [math]::Abs($_ - $NativeHz) -gt 0.005 } | Sort-Object -Unique)
+foreach ($hz in $ordered) {
     $units = [int][math]::Round($hz * $pixels / 10000.0)
     if ($units -lt 1 -or $units -gt 65535) { throw "Частоту $hz Гц нельзя записать в DTD." }
     $actual = ($units * 10000.0) / $pixels
-    $same = @($timings | Where-Object { [math]::Abs($_.ExactHz - $actual) -lt 0.02 })
-    if ($same.Count -gt 0 -or @($plan | Where-Object { $_.ClockUnits -eq $units }).Count -gt 0) {
-        Write-Host "Пропускаю $hz Гц: уже есть."
-        continue
-    }
+    if (@($plan | Where-Object { $_.ClockUnits -eq $units }).Count -gt 0) { Write-Host "Пропускаю $hz Гц: совпадает с другой."; continue }
     $plan += [pscustomobject]@{
         RequestedHz = $hz
         EncodedHz = [math]::Round($actual, 4)
@@ -277,7 +281,6 @@ foreach ($hz in ($wanted | Sort-Object -Unique)) {
         ClockUnits = $units
     }
 }
-if ($plan.Count -eq 0) { throw 'Запрошенные частоты уже есть в DTD базового блока и блоков CTA. Файл не создан.' }
 
 if (-not $OutputBin) {
     $OutputBin = Join-Path $srcDir ('{0}-{1}-{2}.bin' -f $srcName, [int]($plan | Measure-Object RequestedHz -Minimum).Minimum, [int]($plan | Measure-Object RequestedHz -Maximum).Maximum)
@@ -297,13 +300,39 @@ function Update-Checksums([byte[]]$Bytes) {
 function New-Profile($Items) {
     $copy = [byte[]]$edid.Clone()
     $free = [Collections.Generic.List[int]]::new()
-    foreach ($at in $ctaFree) { $free.Add($at) }
     $notes = @()
+    # 1. убрать все прежние режимы 1200x1920. В базовом блоке место превращается в пустой дескриптор (тег 0x10),
+    # в блоках CTA оставшиеся DTD сдвигаются к началу, остальное обнуляется.
+    $slot54Free = $false
+    $removed = 0
+    foreach ($at in $baseOffsets) {
+        if (Read-Timing $copy $at 'Base') {
+            for ($k = 0; $k -lt 18; $k++) { $copy[$at + $k] = 0 }
+            $copy[$at + 3] = 0x10
+            $removed++
+            if ($at -eq 54) { $slot54Free = $true }
+        }
+    }
+    for ($block = 128; $block -lt $copy.Length; $block += 128) {
+        if ($copy[$block] -ne 0x02 -or $copy[$block + 2] -lt 4) { continue }
+        $pos = $block + [int]$copy[$block + 2]
+        $keepers = @()
+        for ($at = $pos; ($at + 18) -le ($block + 127); $at += 18) {
+            if ($copy[$at] -eq 0 -and $copy[$at + 1] -eq 0) { break }
+            if (Read-Timing $copy $at 'CTA') { $removed++ } else { $keepers += , @($copy[$at..($at + 17)]) }
+        }
+        for ($k = $pos; $k -lt $block + 127; $k++) { $copy[$k] = 0 }
+        $w = $pos
+        foreach ($d in $keepers) { for ($k = 0; $k -lt 18; $k++) { $copy[$w + $k] = $d[$k] }; $w += 18 }
+        for ($at = $w; ($at + 18) -le ($block + 127); $at += 18) { $free.Add($at) }
+    }
+    $notes += "Прежних режимов 1200x1920 убрано: $removed. В файле только выбранные частоты и родная."
     foreach ($item in $Items) {
         $dest = -1
+        if ($slot54Free) { $dest = 54; $slot54Free = $false }      # первый (родной) режим становится предпочтительным
         # Keep the first (preferred) base DTD and all non-dummy descriptors.
         # Insert after the last base DTD, leaving all text/range descriptors in order.
-        if ($copy[54] -ne 0 -or $copy[55] -ne 0) {
+        if ($dest -lt 0 -and ($copy[54] -ne 0 -or $copy[55] -ne 0)) {
             $lastDtd = 54
             foreach ($at in $baseOffsets) {
                 if ($copy[$at] -ne 0 -or $copy[$at + 1] -ne 0) { $lastDtd = $at }
@@ -338,10 +367,9 @@ function New-Profile($Items) {
     }
 
     # Widen base range limits only when needed, so the driver will not filter new modes.
-    $allHz = @($timings.ExactHz) + @($Items.EncodedHz)
-    $allMHz = @($timings.ClockMHz) + @($Items.ClockMHz)
-    $allKHz = @($timings | ForEach-Object { $_.ClockMHz * 1000 / $_.HTotal }) +
-        @($Items | ForEach-Object { $_.ClockMHz * 1000 / $template.HTotal })
+    $allHz = @($Items | ForEach-Object { $_.EncodedHz })
+    $allMHz = @($Items | ForEach-Object { $_.ClockMHz })
+    $allKHz = @($Items | ForEach-Object { $_.ClockMHz * 1000 / $template.HTotal })
     foreach ($at in $baseOffsets) {
         if ($copy[$at] -ne 0 -or $copy[$at + 1] -ne 0 -or $copy[$at + 2] -ne 0 -or $copy[$at + 3] -ne 0xFD) { continue }
         # Decode current limits, including EDID 1.4 "+255" offset flags.
