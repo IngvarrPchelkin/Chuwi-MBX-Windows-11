@@ -54,7 +54,7 @@ Intel UHD Graphics (Twin Lake-N, 24 EU), до 1,0 ГГц (множитель 20)
 
 ## Экран
 
-1200×1920 (физически портретная панель, подключена по DSI), sRGB около 98%. Панель подключена по MIPI (в BIOS `Output Select: MIPI1`, `VBT Select: MIPI`). Родная частота 50 Гц (клок 136 887 кГц, 1268 × 2159). Изменение частоты и поворот для Linux описаны у [fstanis](https://github.com/fstanis/chuwi-minibook/blob/main/docs/vbt-patch.md), для Windows: [шаг 13](13-refresh-rate.md). В BIOS есть пункт `Screen Rotation Policy` (Token `1061`, по умолчанию Right Rotation): возможный рычаг ориентации вне системы, **не проверено** ([related-projects.md](related-projects.md#что-ещё-полезного-можно-сделать)).
+1200×1920 (физически портретная панель, подключена по DSI), sRGB около 98%. Панель подключена по MIPI (в BIOS `Output Select: MIPI1`, `VBT Select: MIPI`). Родная частота 50 Гц (клок 136 887 кГц, 1268 × 2159). Изменение частоты и поворот для Linux описаны у [fstanis](https://github.com/fstanis/chuwi-minibook/blob/main/docs/vbt-patch.md), для Windows: [шаг 13](13-refresh-rate.md). В BIOS есть пункт `Screen Rotation Policy` (Token `1061`, по умолчанию Right Rotation): вероятно, поворачивает только вывод самой прошивки (меню BIOS у автора нормальное), на установщик ОС не влияет; **не проверено**. Таблица наблюдений и варианты: [шаг 9, пункт 7](09-windows-roadmap.md#7-портретный-экран-вне-системы). Установщики Windows и Linux и первичная настройка показывают экран портретно, пока система не получит ориентацию.
 
 ## Охлаждение и температуры
 
