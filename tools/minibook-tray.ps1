@@ -195,7 +195,7 @@ public class MbEngine {
                 if (++spikes <= 30) Log("Кулер: скачок оборотов " + FanRpm + " -> " + rpm + ", ШИМ=" + Read(0x1809) + ", режим=" + FanMode);
             } else { rpmSpike = false; FanRpm = rpm; }
         }
-        FanPercent = Read(0x1809) * 100 / 255;
+        FanPercent = (Read(0x1809) * 100 + 127) / 255;
     }
     void FanRestore() {
         if (fanWritten < 0) return;
@@ -759,7 +759,7 @@ Remove-Item $failMark -ErrorAction SilentlyContinue
 $st = @{ Limit = 80; Start = 0; Icon = 'ring'; HzAc = 0; HzDc = 0; BrightDc = 0; Pl1 = 0; Pl2 = 0
     Hud = $false; HudX = 40; HudY = 40; Calib = 0; HzSplit = $false; HzOne = 0; StayAwake = $false
     FanMode = 0; FanValue = 50; HudFields = 'temp,power,freq,fan,battery'; ChartFields = 'temp,power,rpm,battery'
-    Profiles = @(); LidBefore = -1; Discharge = $true; DischargeUp = 2; DischargeDown = 3; Uv = 0; UvStart = $false }
+    Profiles = @(); LidBefore = -1; Discharge = $true; DischargeUp = 2; DischargeDown = 3; FanCurve = $null; Uv = 0; UvStart = $false }
 if (Test-Path $cfg) {
     try {
         $json = Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -767,6 +767,12 @@ if (Test-Path $cfg) {
         if ($null -eq $json.HzSplit -and ($st.HzAc -or $st.HzDc)) { $st.HzSplit = $true }
     } catch { }
 }
+# кривая кулера: процент ШИМ -> обороты, копится сама из замеров (см. Step-Sensors) и кнопкой «Измерить» в окне кулера
+$script:fanCurve = @{}
+if ($st.FanCurve -is [pscustomobject]) {
+    foreach ($fp in $st.FanCurve.PSObject.Properties) { try { $script:fanCurve[[int]$fp.Name] = [int]$fp.Value } catch { } }
+}
+$script:fanCurveDirty = $false
 if ([int]$st.Limit -eq 0 -or ([int]$st.Limit -ge 30 -and [int]$st.Limit -le 99)) { $engine.Limit = [int]$st.Limit }
 $engine.Start_ = [int]$st.Start
 $engine.FanValue = [int]$st.FanValue
@@ -807,6 +813,9 @@ $script:window = $null
 # Настройки значка хранятся в %LOCALAPPDATA%\MiniBook\minibook-limit.json
 function Save-Settings {
     $st.Limit = $engine.Limit; $st.Start = $engine.Start_
+    $curveOut = [ordered]@{}
+    foreach ($k in ($script:fanCurve.Keys | Sort-Object)) { $curveOut[[string]$k] = $script:fanCurve[$k] }
+    $st.FanCurve = $curveOut
     $st | ConvertTo-Json -Depth 5 | Set-Content $cfg -Encoding UTF8
 }
 function Set-Limit([int]$value) {
@@ -881,6 +890,8 @@ $stayItem = Add-Item $chargeMenu.DropDownItems 'От сети не засыпа�
 $dischargeItem = Add-Item $chargeMenu.DropDownItems 'Выше лимита: разряжать от сети' $null {
     $st.Discharge = -not $st.Discharge; $engine.AllowDischarge = $st.Discharge; Save-Settings
 }
+[void]$chargeMenu.DropDownItems.Add('-')
+[void](Add-Item $chargeMenu.DropDownItems 'Батарея и тест автономности...' $null { Show-Battery })
 $calibItem = Add-Item $chargeMenu.DropDownItems 'Калибровка батареи...' $null {
     if ($st.Calib) { $st.Calib = 0; $engine.FullOnce = $false; Save-Settings; return }
     $answer = [Windows.Forms.MessageBox]::Show(
@@ -1014,25 +1025,21 @@ foreach ($p in @(
         Set-Fan ([int]$x[0]) ([int]$x[1])
     }
 }
-$fanPercent = Add-Item $fanMenu.DropDownItems 'Свои обороты в %...' $null {
-    $value = Ask-Number 'Обороты кулера, % (от 75 °C всё равно будет максимум)' 30 72 '45'
-    if ($null -ne $value) { Set-Fan 3 $value }
-}
-$fanRpm = Add-Item $fanMenu.DropDownItems 'Свои обороты в об/мин...' $null {
-    $now = if ($engine.FanRpm -ge 1000) { [string]$engine.FanRpm } else { '3000' }
-    $value = Ask-Number 'Держать обороты, об/мин (в пределах 30-72 % мощности кулера)' 1000 8000 $now
-    if ($null -ne $value) { Set-Fan 4 $value }
-}
+$fanCustom = Add-Item $fanMenu.DropDownItems 'Свои обороты...' $null { Show-FanDialog }
 $fanInfo = Add-Item $fanMenu.DropDownItems '-' $null $null
 $fanInfo.Enabled = $false
 $fanMenu.add_DropDownOpening({
     $now = if ($engine.FanMode) { "$($engine.FanMode) $($engine.FanValue)" } else { '0 0' }
     $preset = $false
     foreach ($i in $fans) { $i.Checked = [string]$i.Tag -eq $now; if ($i.Checked) { $preset = $true } }
-    $fanPercent.Checked = -not $preset -and $engine.FanMode -eq 3
-    $fanPercent.Text = if ($fanPercent.Checked) { "Свои обороты: $($engine.FanValue) %" } else { 'Свои обороты в %...' }
-    $fanRpm.Checked = $engine.FanMode -eq 4
-    $fanRpm.Text = if ($fanRpm.Checked) { "Свои обороты: $($engine.FanValue) об/мин" } else { 'Свои обороты в об/мин...' }
+    $fanCustom.Checked = -not $preset -and ($engine.FanMode -eq 3 -or $engine.FanMode -eq 4)
+    $fanCustom.Text = 'Свои обороты...'
+    if ($fanCustom.Checked) {
+        $approx = if ($engine.FanMode -eq 3) { Get-FanRpmAt $engine.FanValue } else { $null }
+        $fanCustom.Text = if ($engine.FanMode -eq 4) { "Свои обороты: $($engine.FanValue) об/мин (по тахометру)..." }
+            elseif ($null -ne $approx) { "Свои обороты: $($engine.FanValue) % (около $approx об/мин)..." }
+            else { "Свои обороты: $($engine.FanValue) %..." }
+    }
     $fanInfo.Text = "Сейчас: $($engine.FanRpm) об/мин, $($engine.FanPercent) %, $($engine.TempCpu) °C"
 })
 
@@ -1109,7 +1116,6 @@ $hudMenu.add_DropDownOpening({
     foreach ($i in $hudChecks) { $i.Checked = Test-Field 'HudFields' ([string]$i.Tag) }
 })
 [void](Add-Item $menu.Items 'Графики и статистика...' $null { Show-Stats })
-[void](Add-Item $menu.Items 'Батарея и тест автономности...' $null { Show-Battery })
 $styleMenu = Add-Item $menu.Items 'Вид значка' $null $null
 $styles = @()
 $styleList = @(
@@ -1409,11 +1415,11 @@ function Update-Icon {
         }
         'plate' {
             # цветная плашка с цифрами: состояние видно по цвету всего значка
-            $path = New-RoundPath 0 0 $n $n ($n * 0.22)
+            $path = New-RoundPath 0 0 $n $n ($n * 0.08)
             $g.FillPath($brush, $path)
             $lum = 0.299 * $color.R + 0.587 * $color.G + 0.114 * $color.B
             $textBrush = New-Object Drawing.SolidBrush $(if ($lum -gt 140) { [Drawing.Color]::FromArgb(20, 20, 20) } else { [Drawing.Color]::White })
-            Add-Digits $g $textBrush $value ($n / 2) ($n / 2) ($n * 0.9) ($n * 0.7)
+            Add-Digits $g $textBrush $value ($n / 2) ($n / 2) ($n * 0.76) ($n * 0.6)
             $path.Dispose(); $textBrush.Dispose()
         }
         'pie' {
@@ -1490,6 +1496,17 @@ function Step-Sensors {
         Rpm = $engine.FanRpm; Fan = $engine.FanPercent; Battery = $engine.Real; Volt = $engine.Millivolts / 1000
         Board = $engine.TempBoard; Ghz = $script:ghz; Load = $script:load; Plugged = $engine.Plugged }
     [void]$script:history30.Add($script:sample)
+    # точка кривой кулера: ШИМ не менялся 10 секунд, и обороты двух последних замеров отличаются меньше чем на 5 %
+    $pwmNow = [int]$engine.FanPercent
+    if ($pwmNow -ne $script:fanPwm) { $script:fanPwm = $pwmNow; $script:fanSince = Get-Date; $script:fanPrev = 0 }
+    elseif ($pwmNow -ge 30 -and $engine.FanRpm -gt 500 -and ((Get-Date) - $script:fanSince).TotalSeconds -ge 10) {
+        $rpmNow = [int]$engine.FanRpm
+        if ($script:fanPrev -gt 0 -and [Math]::Abs($rpmNow - $script:fanPrev) -lt $rpmNow * 0.05 -and $script:fanCurve[$pwmNow] -ne $rpmNow) {
+            $script:fanCurve[$pwmNow] = $rpmNow; $script:fanCurveDirty = $true
+        }
+        $script:fanPrev = $rpmNow
+    }
+    if ($script:fanCurveDirty -and $script:tickNo % 60 -eq 0) { $script:fanCurveDirty = $false; Save-Settings }
     while ($script:history30.Count -gt 1800) { $script:history30.RemoveAt(0) }
 }
 
@@ -1803,6 +1820,136 @@ function Show-Undervolt {
 }
 
 # ---- окно лимитов мощности
+# ---- кулер: связь процента и оборотов по измеренной кривой
+function Get-FanPoints { @($script:fanCurve.GetEnumerator() | Sort-Object { [int]$_.Key }) }
+function Get-FanRpmAt([double]$pct) {
+    $pts = Get-FanPoints
+    if ($pts.Count -lt 2) { return $null }
+    $i = 0
+    while ($i -lt $pts.Count - 2 -and $pct -gt [int]$pts[$i + 1].Key) { $i++ }
+    $x0 = [double]$pts[$i].Key; $y0 = [double]$pts[$i].Value; $x1 = [double]$pts[$i + 1].Key; $y1 = [double]$pts[$i + 1].Value
+    [int][Math]::Max(0, $y0 + ($y1 - $y0) * ($pct - $x0) / ($x1 - $x0))
+}
+function Get-FanPctAt([double]$rpm) {
+    $pts = Get-FanPoints
+    if ($pts.Count -lt 2) { return $null }
+    $best = $null
+    for ($i = 0; $i -lt $pts.Count - 1; $i++) {
+        $x0 = [double]$pts[$i].Key; $y0 = [double]$pts[$i].Value; $x1 = [double]$pts[$i + 1].Key; $y1 = [double]$pts[$i + 1].Value
+        if ($y1 -eq $y0) { continue }
+        $x = $x0 + ($x1 - $x0) * ($rpm - $y0) / ($y1 - $y0)
+        $inside = $rpm -ge [Math]::Min($y0, $y1) -and $rpm -le [Math]::Max($y0, $y1)
+        if ($inside -or $null -eq $best) { $best = $x }
+        if ($inside) { break }
+    }
+    if ($null -eq $best) { return $null }
+    [int][Math]::Max(30, [Math]::Min(72, [Math]::Round($best)))
+}
+function Show-FanDialog {
+    if ($script:fanForm -and -not $script:fanForm.IsDisposed) { $script:fanForm.Activate(); return }
+    $scale = [Windows.Forms.SystemInformation]::SmallIconSize.Width / 16
+    $f = New-Object Windows.Forms.Form
+    $f.Text = 'MiniBook: свои обороты кулера'
+    $f.Font = New-Object Drawing.Font 'Segoe UI', 10
+    $f.AutoScaleMode = 'None'
+    $f.StartPosition = 'CenterScreen'
+    $f.FormBorderStyle = 'FixedDialog'
+    $f.MaximizeBox = $false
+    $f.ClientSize = New-Object Drawing.Size ([int](400 * $scale)), ([int](250 * $scale))
+    function New-Label([string]$text, [int]$x, [int]$y, [int]$w, [int]$h) {
+        $l = New-Object Windows.Forms.Label
+        $l.Text = $text; $l.SetBounds([int]($x * $scale), [int]($y * $scale), [int]($w * $scale), [int]($h * $scale)); $f.Controls.Add($l); $l
+    }
+    $curMode = [int]$engine.FanMode
+    $curPct = if ($curMode -eq 3) { [int]$engine.FanValue } else { [int]$engine.FanPercent }
+    $curPct = [Math]::Max(30, [Math]::Min(72, $curPct))
+    [void](New-Label 'Мощность кулера, %' 12 14 190 24)
+    $script:fanPct = New-Object Windows.Forms.NumericUpDown
+    $script:fanPct.Minimum = 30; $script:fanPct.Maximum = 72; $script:fanPct.Value = $curPct
+    $script:fanPct.SetBounds([int](210 * $scale), [int](12 * $scale), [int](100 * $scale), [int](28 * $scale))
+    $f.Controls.Add($script:fanPct)
+    [void](New-Label 'Обороты, об/мин' 12 52 190 24)
+    $script:fanRpmBox = New-Object Windows.Forms.NumericUpDown
+    $script:fanRpmBox.Minimum = 500; $script:fanRpmBox.Maximum = 8000; $script:fanRpmBox.Increment = 50
+    $first = Get-FanRpmAt $curPct
+    $script:fanRpmBox.Value = [Math]::Max(500, [Math]::Min(8000, $(if ($null -ne $first) { $first } else { 3000 })))
+    $script:fanRpmBox.SetBounds([int](210 * $scale), [int](50 * $scale), [int](100 * $scale), [int](28 * $scale))
+    $f.Controls.Add($script:fanRpmBox)
+    $script:fanHint = New-Label '' 12 92 376 70
+    $script:fanSync = $false
+    $script:fanUpdateHint = {
+        $n = $script:fanCurve.Count
+        $script:fanRpmBox.Enabled = $n -ge 2
+        $script:fanHint.Text = if ($n -ge 2) {
+            "Соответствие % и об/мин взято из измерений на этом ноутбуке (точек: $n). Меняете одно, другое пересчитывается. От 75 °C кулер всё равно на максимуме."
+        } else {
+            'Соответствия % и об/мин пока нет: значок запишет его сам, когда кулер поработает на разных значениях, или нажмите «Измерить» (около минуты, кулер пройдёт 30, 40, 50, 60 и 72 %).'
+        }
+    }
+    & $script:fanUpdateHint
+    $script:fanPct.add_ValueChanged({
+        if ($script:fanSync) { return }
+        $script:fanSync = $true
+        $r = Get-FanRpmAt $script:fanPct.Value
+        if ($null -ne $r) { $script:fanRpmBox.Value = [Math]::Max(500, [Math]::Min(8000, $r)) }
+        $script:fanSync = $false
+    })
+    $script:fanRpmBox.add_ValueChanged({
+        if ($script:fanSync) { return }
+        $script:fanSync = $true
+        $p = Get-FanPctAt $script:fanRpmBox.Value
+        if ($null -ne $p) { $script:fanPct.Value = $p }
+        $script:fanSync = $false
+    })
+    $script:fanMeasureBtn = New-Object Windows.Forms.Button
+    $script:fanMeasureBtn.Text = 'Измерить (около минуты)'
+    $script:fanMeasureBtn.SetBounds([int](12 * $scale), [int](170 * $scale), [int](376 * $scale), [int](32 * $scale))
+    $f.Controls.Add($script:fanMeasureBtn)
+    $ok = New-Object Windows.Forms.Button
+    $ok.Text = 'OK'; $ok.SetBounds([int](12 * $scale), [int](208 * $scale), [int](184 * $scale), [int](32 * $scale))
+    $cancel = New-Object Windows.Forms.Button
+    $cancel.Text = 'Отмена'; $cancel.SetBounds([int](204 * $scale), [int](208 * $scale), [int](184 * $scale), [int](32 * $scale))
+    $f.Controls.Add($ok); $f.Controls.Add($cancel)
+    $script:fanOk = $ok
+
+    # измерение: кулер по очереди ставится на 30, 40, 50, 60 и 72 %; точки пишет Step-Sensors
+    $script:fanMeasure = $null
+    $script:fanMeasureTimer = New-Object Windows.Forms.Timer
+    $script:fanMeasureTimer.Interval = 1000
+    $script:fanStopMeasure = {
+        $script:fanMeasureTimer.Stop()
+        if ($script:fanMeasure) { Set-Fan $script:fanMeasure.OldMode $script:fanMeasure.OldValue; $script:fanMeasure = $null }
+        $script:fanMeasureBtn.Text = 'Измерить (около минуты)'
+        $script:fanPct.Enabled = $true; $script:fanOk.Enabled = $true
+        & $script:fanUpdateHint
+    }
+    $script:fanMeasureTimer.add_Tick({
+        $m = $script:fanMeasure
+        if (-not $m) { return }
+        if ($m.Left -le 0) {
+            $m.Idx++
+            if ($m.Idx -ge $m.Steps.Count) { & $script:fanStopMeasure; return }
+            Set-Fan 3 $m.Steps[$m.Idx]; $m.Left = 14
+        } else { $m.Left-- }
+        $script:fanMeasureBtn.Text = ('Измеряю {0} %, осталось {1} с (нажмите, чтобы прервать)' -f $m.Steps[$m.Idx], ($m.Left + ($m.Steps.Count - $m.Idx - 1) * 14))
+    })
+    $script:fanMeasureBtn.add_Click({
+        if ($script:fanMeasure) { & $script:fanStopMeasure; return }
+        $script:fanMeasure = @{ Steps = @(30, 40, 50, 60, 72); Idx = 0; Left = 14; OldMode = [int]$engine.FanMode; OldValue = [int]$engine.FanValue }
+        $script:fanPct.Enabled = $false; $script:fanOk.Enabled = $false
+        Set-Fan 3 30
+        $script:fanMeasureTimer.Start()
+    })
+    $ok.add_Click({
+        $v = [int]$script:fanPct.Value
+        Set-Fan 3 $v
+        $script:fanForm.Close()
+    })
+    $cancel.add_Click({ $script:fanForm.Close() })
+    $f.add_FormClosing({ if ($script:fanMeasure) { & $script:fanStopMeasure }; $script:fanMeasureTimer.Dispose() })
+    $script:fanForm = $f
+    $f.Show()
+}
 function Show-Power {
     if (-not $cpu) {
         [void][Windows.Forms.MessageBox]::Show("Положите IntelMSR.bin рядом со скриптом (тот же архив PawnIO.Modules, откуда LpcIO.bin) и перезапустите значок.", 'MiniBook')
