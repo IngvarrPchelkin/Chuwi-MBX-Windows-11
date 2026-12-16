@@ -19,6 +19,9 @@ refresh-rate.ps1 -Probe, с отбором через -Keep или -Choose). Б�
 Экспортированные .bin содержат серийный номер и название монитора: в репозиторий их не добавляйте.
 
 .EXAMPLE
+.\cru-edid-profile.ps1 -Range 30-145
+(самое простое: заводской EDID панели берётся из реестра, файл chuwi-30-145.bin создаётся рядом со скриптом; -InputBin нужен только если брать выгрузку из CRU)
+.EXAMPLE
 .\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin
 (только показать найденные тайминги 1200x1920 и частоты, ничего не создавать)
 .EXAMPLE
@@ -33,13 +36,12 @@ refresh-rate.ps1 -Probe, с отбором через -Keep или -Choose). Б�
 .EXAMPLE
 .\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -AddHz 60.5,66,80.25,91 -OutputBin .\chuwi-forum.bin
 .NOTES
-Всегда делайте файл из исходной (заводской) выгрузки EDID, а не из уже изменённой: так в итоге останутся только нужные частоты.
+Всегда делайте файл из исходного (заводского) EDID, а не из уже изменённого: так в итоге останутся только нужные частоты.
 Блоки EDID: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/overriding-monitor-edids
 Формат DTD: https://en.wikipedia.org/wiki/Extended_Display_Identification_Data
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)]
     [string]$InputBin,
     [ValidateRange(1, 200)]
     [double]$SourceHz,
@@ -55,12 +57,39 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$file = Get-Item -LiteralPath $InputBin
-if ($file -isnot [IO.FileInfo] -or $file.Length -lt 128 -or
-    $file.Length -gt 32768 -or $file.Length % 128 -ne 0) {
-    throw 'Нужен двоичный файл EDID из CRU (Export, .bin) из целых 128-байтовых блоков.'
+if ($InputBin) {
+    $file = Get-Item -LiteralPath $InputBin
+    if ($file -isnot [IO.FileInfo] -or $file.Length -lt 128 -or
+        $file.Length -gt 32768 -or $file.Length % 128 -ne 0) {
+        throw 'Нужен двоичный файл EDID из CRU (Export, .bin) из целых 128-байтовых блоков.'
+    }
+    $edid = [IO.File]::ReadAllBytes($file.FullName)
+    $srcName = $file.BaseName; $srcDir = Split-Path -Parent $file.FullName
+} else {
+    # Без -InputBin берём заводской EDID встроенной панели из реестра (только чтение). CRU пишет свою подмену в отдельное
+    # значение EDID_OVERRIDE, поэтому исходный EDID там остаётся и после импорта в CRU.
+    $found = @()
+    $enumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY'
+    foreach ($mon in @(Get-ChildItem $enumRoot -ErrorAction SilentlyContinue)) {
+        foreach ($inst in @(Get-ChildItem $mon.PSPath -ErrorAction SilentlyContinue)) {
+            $raw = (Get-ItemProperty (Join-Path $inst.PSPath 'Device Parameters') -Name EDID -ErrorAction SilentlyContinue).EDID
+            if (-not $raw -or $raw.Length -lt 128) { continue }
+            $isPanel = $false
+            foreach ($d in 54, 72, 90, 108) {
+                $pw = [int]$raw[$d + 2] + (([int]$raw[$d + 4] -band 0xF0) -shl 4)
+                $ph = [int]$raw[$d + 5] + (([int]$raw[$d + 7] -band 0xF0) -shl 4)
+                if (($raw[$d] -ne 0 -or $raw[$d + 1] -ne 0) -and $pw -eq 1200 -and $ph -eq 1920) { $isPanel = $true }
+            }
+            if ($isPanel) { $found += [pscustomobject]@{ Where = $inst.Name; Bytes = [byte[]]$raw } }
+        }
+    }
+    if ($found.Count -eq 0) {
+        throw 'Не нашёл в реестре EDID панели 1200x1920. Выгрузите EDID из CRU (Export) и укажите файл: -InputBin .\chuwi-original.bin'
+    }
+    Write-Host ('EDID взят из реестра: ' + $found[0].Where)
+    $edid = $found[0].Bytes
+    $srcName = 'chuwi'; $srcDir = $PSScriptRoot
 }
-$edid = [IO.File]::ReadAllBytes($file.FullName)
 if ([BitConverter]::ToString($edid,0,8) -ne '00-FF-FF-FF-FF-FF-FF-00' -or
     $edid[18] -ne 1 -or $edid[19] -notin 3,4 -or
     (1 + [int]$edid[126]) * 128 -ne $edid.Length) {
@@ -217,7 +246,7 @@ foreach ($hz in ($wanted | Sort-Object -Unique)) {
 if ($plan.Count -eq 0) { throw 'Запрошенные частоты уже есть в DTD базового блока и блоков CTA. Файл не создан.' }
 
 if (-not $OutputBin) {
-    $OutputBin = Join-Path (Split-Path -Parent $file.FullName) ('{0}-{1}-{2}.bin' -f $file.BaseName, [int]($plan | Measure-Object RequestedHz -Minimum).Minimum, [int]($plan | Measure-Object RequestedHz -Maximum).Maximum)
+    $OutputBin = Join-Path $srcDir ('{0}-{1}-{2}.bin' -f $srcName, [int]($plan | Measure-Object RequestedHz -Minimum).Minimum, [int]($plan | Measure-Object RequestedHz -Maximum).Maximum)
 }
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputBin)
 if ([IO.Path]::GetExtension($output) -ne '.bin') { throw 'У выходного файла должно быть расширение .bin.' }
