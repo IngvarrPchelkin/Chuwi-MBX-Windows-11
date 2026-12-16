@@ -68,23 +68,29 @@ if ($InputBin) {
 } else {
     # Без -InputBin берём заводской EDID встроенной панели из реестра (только чтение). CRU пишет свою подмену в отдельное
     # значение EDID_OVERRIDE, поэтому исходный EDID там остаётся и после импорта в CRU.
-    $found = @()
+    $found = @(); $seen = @()
     $enumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum\DISPLAY'
     foreach ($mon in @(Get-ChildItem $enumRoot -ErrorAction SilentlyContinue)) {
         foreach ($inst in @(Get-ChildItem $mon.PSPath -ErrorAction SilentlyContinue)) {
             $raw = (Get-ItemProperty (Join-Path $inst.PSPath 'Device Parameters') -Name EDID -ErrorAction SilentlyContinue).EDID
             if (-not $raw -or $raw.Length -lt 128) { continue }
+            $dtds = @()
             $isPanel = $false
             foreach ($d in 54, 72, 90, 108) {
                 $pw = [int]$raw[$d + 2] + (([int]$raw[$d + 4] -band 0xF0) -shl 4)
                 $ph = [int]$raw[$d + 5] + (([int]$raw[$d + 7] -band 0xF0) -shl 4)
+                if ($raw[$d] -ne 0 -or $raw[$d + 1] -ne 0) { $dtds += ('{0}x{1}' -f $pw, $ph) }
                 if (($raw[$d] -ne 0 -or $raw[$d + 1] -ne 0) -and $pw -eq 1200 -and $ph -eq 1920) { $isPanel = $true }
             }
+            $hasOverride = [bool](Get-ItemProperty (Join-Path $inst.PSPath 'Device Parameters') -Name EDID_OVERRIDE -ErrorAction SilentlyContinue)
+            $seen += ('{0}: {1} байт, режимы в базовом блоке: {2}, EDID_OVERRIDE: {3}' -f $inst.Name, $raw.Length, $(if ($dtds) { $dtds -join ' ' } else { 'нет' }), $(if ($hasOverride) { 'есть' } else { 'нет' }))
             if ($isPanel) { $found += [pscustomobject]@{ Where = $inst.Name; Bytes = [byte[]]$raw } }
         }
     }
     if ($found.Count -eq 0) {
-        throw 'Не нашёл в реестре EDID панели 1200x1920. Выгрузите EDID из CRU (Export) и укажите файл: -InputBin .\chuwi-original.bin'
+        Write-Host 'Записи EDID в реестре (HKLM\SYSTEM\CurrentControlSet\Enum\DISPLAY):'
+        if ($seen) { $seen | ForEach-Object { Write-Host "  $_" } } else { Write-Host '  нет ни одной' }
+        throw 'Не нашёл в реестре EDID панели 1200x1920 (после сброса через CRU Windows может не хранить заводской EDID встроенной панели). Выгрузите EDID из CRU (Export) и укажите файл: -InputBin .\chuwi-original.bin'
     }
     Write-Host ('EDID взят из реестра: ' + $found[0].Where)
     $edid = $found[0].Bytes
@@ -184,6 +190,14 @@ if ($PSBoundParameters.ContainsKey('SourceHz')) {
     }
 } else {
     $matchesHz = $timings
+}
+if ($matchesHz.Count -gt 1 -and -not $PSBoundParameters.ContainsKey('SourceHz')) {
+    # в EDID уже несколько режимов (например, после прежнего профиля): берём родной 50 Гц, если он один
+    $native = @($timings | Where-Object { [math]::Abs($_.ExactHz - 50) -lt 0.5 })
+    if ($native.Count -eq 1) {
+        Write-Warning ('В EDID уже {0} режимов 1200x1920, это не заводской файл: старые режимы сохранятся в новом. Для чистого результата сбросьте CRU (reset-all.exe), перезагрузитесь и выгрузите заводской EDID. Исходным беру родной 50 Гц.' -f $timings.Count)
+        $matchesHz = $native
+    }
 }
 if ($matchesHz.Count -ne 1) {
     throw 'Исходный тайминг не найден или неоднозначен. Сначала запустите без -SourceHz, затем выберите единственный с -SourceHz.'
