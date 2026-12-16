@@ -27,6 +27,7 @@ CFG Lock и Tcc Offset проверяются чтением регистров 
 Read MSR 0xE2: High 32bit(EDX) = 0x00000000, Low 32bit(EAX) = 0x74000008
 Read MSR 0x1A2: High 32bit(EDX) = 0x00000000, Low 32bit(EAX) = 0x8A690000
 ```
+<img width="1920" height="1135" alt="изображение" src="https://github.com/user-attachments/assets/7ce987e8-62dd-470b-96dc-06b6a4e827f6" />
 
 ### Как расшифровать 0xE2 (CFG Lock)
 
