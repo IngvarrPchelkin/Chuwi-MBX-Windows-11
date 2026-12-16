@@ -171,8 +171,25 @@ if ($Probe) {
         @{ Date = (Get-Date).ToString('s'); Base = $factory; Good = @($good | Sort-Object -Unique); Bad = @($bad | Sort-Object -Unique) } |
             ConvertTo-Json | Set-Content $goodFile -Encoding UTF8
     }
-    Write-Host ("Подбор частоты. Сейчас {0} Гц, заводская {1} Гц. На каждой частоте {2} с: Y или Enter, если картинка нормальная (идём дальше сразу), N или Esc, если плохая." -f $orig, $factory, $Seconds)
-    Write-Host "Если ничего не нажать, частота считается плохой (чёрный экран). После плохой сразу возвращается $factory Гц и спрашивается, продолжать ли."
+    $queue = @($queue | Where-Object { $_ -ne $factory })
+    Write-Host ''
+    Write-Host '=== Подбор частоты экрана ===' -ForegroundColor Cyan
+    Write-Host ("Сейчас {0} Гц, заводская {1} Гц. Каждая частота включается временно на {2} секунд." -f $orig, $factory, $Seconds)
+    Write-Host '  Y или Enter: картинка нормальная, идём к следующей частоте сразу.'
+    Write-Host '  N или Esc:   картинка плохая (полосы, мерцание, артефакты).'
+    Write-Host '  Ничего не нажато: чёрный экран, считается плохой.'
+    Write-Host ("После плохой частоты сразу возвращается {0} Гц, и скрипт спрашивает, продолжать ли подбор." -f $factory)
+    Write-Host 'Если остановиться, останется последняя рабочая частота (до плохой).'
+    Write-Host ''
+    if ($queue.Count -eq 0) { Write-Host 'Нет частот для проверки (всё уже проверено или не подходит под -From, -To, -Only).'; return }
+    Write-Host ('Будут проверены, Гц: ' + ($queue -join ', '))
+    if (-not ($queue | Where-Object { $_ -lt $factory })) {
+        Write-Warning ("В списке драйвера нет частот ниже {0} Гц, поэтому 30-45 Гц не проверяются. Чтобы они появились, сделайте файл: cru-edid-profile.ps1 -Range 30-145 и импортируйте его в CRU (шаг 13)." -f $factory)
+    }
+    Write-Host -NoNewline 'Нажмите Y или Enter, чтобы начать, N или Esc, чтобы отменить: '
+    $go = Read-Verdict 300 $null
+    Write-Host ''
+    if (-not $go) { Write-Host 'Отменено, частота не менялась.'; return }
     $lastGood = $null
     try {
         foreach ($hz in $queue) {
