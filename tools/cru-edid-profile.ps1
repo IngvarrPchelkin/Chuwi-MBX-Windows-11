@@ -23,7 +23,7 @@ refresh-rate.ps1 -Probe, с отбором через -Keep или -Choose). Б�
 
 .EXAMPLE
 .\cru-edid-profile.ps1 -Range 30-145
-(самое простое: заводской EDID панели берётся из реестра, файл chuwi-30-145.bin создаётся рядом со скриптом; -InputBin нужен только если брать выгрузку из CRU)
+(заводской EDID панели берётся из реестра, файл chuwi-30-145.bin создаётся рядом со скриптом; -InputBin нужен только если брать выгрузку из CRU)
 .EXAMPLE
 .\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin
 (только показать найденные тайминги 1200x1920 и частоты, ничего не создавать)
@@ -34,8 +34,8 @@ refresh-rate.ps1 -Probe, с отбором через -Keep или -Choose). Б�
 .\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -FromProbe -Choose -OutputBin .\chuwi-final.bin
 (итоговый файл по результатам refresh-rate.ps1 -Probe; -Choose спросит, какие из хороших частот оставить)
 .EXAMPLE
-.\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -FromProbe -Keep 30-50,75 -OutputBin .\chuwi-final.bin
-(то же без вопросов: оставить хорошие частоты из диапазона 30-50 и 75)
+.\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -FromProbe -Keep 30-50,75 -Exclude 45 -OutputBin .\chuwi-final.bin
+(то же без вопросов: оставить хорошие частоты из диапазона 30-50 и 75, кроме 45; -Exclude убирает ненужные частоты и в других режимах)
 .EXAMPLE
 .\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -AddHz 60.5,66,80.25,91 -OutputBin .\chuwi-forum.bin
 .NOTES
@@ -56,6 +56,7 @@ param(
     [switch]$FromProbe,
     [string]$Keep,
     [switch]$Choose,
+    [string]$Exclude,
     [ValidateRange(30, 150)]
     [double]$NativeHz = 50,
     [string]$OutputBin
@@ -70,6 +71,12 @@ if ($InputBin) {
     }
     $edid = [IO.File]::ReadAllBytes($file.FullName)
     $srcName = $file.BaseName; $srcDir = Split-Path -Parent $file.FullName
+    # запомнить исходный файл: refresh-rate.ps1 после подбора предложит собрать из него итоговый EDID
+    try {
+        $mbDir = Join-Path $env:LOCALAPPDATA 'MiniBook'
+        if (-not (Test-Path $mbDir)) { New-Item -ItemType Directory -Path $mbDir -Force | Out-Null }
+        Set-Content -LiteralPath (Join-Path $mbDir 'minibook-edid-source.txt') $file.FullName -Encoding UTF8
+    } catch { }
 } else {
     # Без -InputBin берём заводской EDID встроенной панели из реестра (только чтение). CRU пишет свою подмену в отдельное
     # значение EDID_OVERRIDE, поэтому исходный EDID там остаётся и после импорта в CRU.
@@ -251,6 +258,7 @@ if ($FromProbe) {
     if (-not $goodHz) { throw 'В результатах подбора нет хороших частот.' }
     Write-Host ('Хорошие частоты по результатам подбора: ' + ($goodHz -join ', '))
     if ($Choose -and -not $Keep) { $Keep = Read-Host 'Какие оставить? Enter = все, или список и диапазоны (например 30-50,75)' }
+    if ($Choose -and -not $Exclude) { $Exclude = Read-Host 'Какие убрать из списка? Enter = ничего (например 55,65 или 100-145)' }
     if ($Keep) {
         $pairs = @(Read-HzSpec $Keep)
         $goodHz = @($goodHz | Where-Object { $hzNow = $_; @($pairs | Where-Object { $hzNow -ge $_[0] - 0.01 -and $hzNow -le $_[1] + 0.01 }).Count -gt 0 })
@@ -258,8 +266,13 @@ if ($FromProbe) {
     }
     $wanted += $goodHz
 }
+if ($Exclude) {
+    $dropPairs = @(Read-HzSpec $Exclude)
+    $wanted = @($wanted | Where-Object { $hzNow = $_; @($dropPairs | Where-Object { $hzNow -ge $_[0] - 0.01 -and $hzNow -le $_[1] + 0.01 }).Count -eq 0 })
+    Write-Host ('Убраны из списка: ' + $Exclude + ' (родная ' + $NativeHz + ' Гц остаётся всегда)')
+}
 $wanted = @($wanted | Where-Object { $_ -ge 30 -and $_ -le 150 })
-if (-not $wanted) { throw 'Нет частот в диапазоне 30-150 Гц. Файл не создан.' }
+if (-not $wanted) { Write-Host 'Выбранных частот нет, в файле будет только родная.'; $wanted = @() }
 if (@($wanted | Where-Object { $_ -gt 90 }).Count -gt 0) {
     Write-Warning 'Частоты выше 90 Гц это разгон матрицы: на ноутбуке автора выше 115 Гц были полосы и мерцание.'
 }
@@ -284,6 +297,8 @@ foreach ($hz in $ordered) {
 
 if (-not $OutputBin) {
     $OutputBin = Join-Path $srcDir ('{0}-{1}-{2}.bin' -f $srcName, [int]($plan | Measure-Object RequestedHz -Minimum).Minimum, [int]($plan | Measure-Object RequestedHz -Maximum).Maximum)
+    $nameN = 2
+    while (Test-Path -LiteralPath $OutputBin) { $OutputBin = $OutputBin -replace '(-v\d+)?\.bin$', "-v$nameN.bin"; $nameN++ }
 }
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputBin)
 if ([IO.Path]::GetExtension($output) -ne '.bin') { throw 'У выходного файла должно быть расширение .bin.' }

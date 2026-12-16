@@ -223,7 +223,22 @@ if ($Probe) {
     Write-Host ("Плохие: {0}" -f $(if ($bad) { ($bad | Sort-Object -Unique) -join ', ' } else { 'нет' }))
     Write-Host ("Сейчас оставлено: {0} Гц (вернуть заводскую: -Set {1}). Результат: {2}" -f $final, $factory, $goodFile)
     Write-Host 'Если подбор прервался, продолжите с -Resume. Дальше: усыпите ноутбук и проверьте хорошие частоты после пробуждения (часть вылетает именно после сна).'
-    Write-Host 'Итоговый файл только с нужными частотами: cru-edid-profile.ps1 -InputBin исходный.bin -SourceHz 50 -FromProbe -Choose (шаг 13).'
+    if (-not $good) { return }
+    # предложить сразу собрать итоговый EDID: хорошие частоты можно оставить все или убрать лишние
+    Write-Host ''
+    Write-Host -NoNewline 'Создать новый EDID с подобранными частотами? Y или Enter: да, N или Esc: нет: '
+    $make = Read-Verdict 120 $null
+    Write-Host ''
+    if (-not $make) { Write-Host 'Позже: cru-edid-profile.ps1 -InputBin исходный.bin -FromProbe -Choose (шаг 13).'; return }
+    $cruScript = Join-Path $PSScriptRoot 'cru-edid-profile.ps1'
+    if (-not (Test-Path $cruScript)) { Write-Warning 'Рядом нет cru-edid-profile.ps1. Запустите подбор из папки tools репозитория.'; return }
+    $srcFile = Join-Path $dataDir 'minibook-edid-source.txt'
+    $src = if (Test-Path $srcFile) { (Get-Content $srcFile -Raw).Trim() } else { '' }
+    $answer = Read-Host $(if ($src) { "Исходный .bin с таймингом 1200x1920 (Enter = $src)" } else { 'Путь к исходному .bin с таймингом 1200x1920 (например .\90hz.bin)' })
+    if ($answer) { $src = $answer.Trim('"') }
+    if (-not $src -or -not (Test-Path -LiteralPath $src)) { Write-Warning 'Файл не найден. Позже: cru-edid-profile.ps1 -InputBin файл.bin -FromProbe -Choose.'; return }
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $cruScript -InputBin $src -FromProbe -Choose
+    Write-Host 'Дальше: в CRU Import нового файла, restart64.exe (шаг 13).'
     return
 }
 if ($Set -gt 0) { Set-Rate $Set; return }
