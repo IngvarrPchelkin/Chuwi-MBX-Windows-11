@@ -28,7 +28,7 @@
   %LOCALAPPDATA%\MiniBook\minibook-refresh-good.json; прерванный подбор продолжает -Resume. -Toggle без -A и -B
   переключает между наименьшей и наибольшей из «хороших». По умолчанию пробуются все частоты из списка драйвера
   (ограничить: -From, -To, -Only). Проверку после сна скрипт не делает: усыпите ноутбук и проверьте сами
-  (см. docs/13-refresh-rate.md).
+  (см. docs/11-refresh-rate.md).
 
   Откат: -Set с прежним значением. Что менять скрипт не умеет: разрешение, масштаб, поворот.
 #>
@@ -185,7 +185,7 @@ if ($Probe) {
     if ($queue.Count -eq 0) { Write-Host 'Нет частот для проверки (всё уже проверено или не подходит под -From, -To, -Only).'; return }
     Write-Host ('Будут проверены, Гц: ' + ($queue -join ', '))
     if (-not ($queue | Where-Object { $_ -lt $factory })) {
-        Write-Warning ("В списке драйвера нет частот ниже {0} Гц, поэтому 30-45 Гц не проверяются. Чтобы они появились, сделайте файл: cru-edid-profile.ps1 -Range 30-145 и импортируйте его в CRU (шаг 13)." -f $factory)
+        Write-Warning ("В списке драйвера нет частот ниже {0} Гц, поэтому 30-45 Гц не проверяются. Чтобы они появились, сделайте файл: cru-edid-profile.ps1 -Range 30-145 и импортируйте его в CRU (шаг 11)." -f $factory)
     }
     Write-Host -NoNewline 'Нажмите Y или Enter, чтобы начать, N или Esc, чтобы отменить: '
     $go = Read-Verdict 300 $null
@@ -230,7 +230,7 @@ if ($Probe) {
     Write-Host -NoNewline 'Создать новый EDID с подобранными частотами? Y или Enter: да, N или Esc: нет: '
     $make = Read-Verdict 120 $null
     Write-Host ''
-    if (-not $make) { Write-Host 'Позже: cru-edid-profile.ps1 -InputBin исходный.bin -FromProbe -Choose (шаг 13).'; return }
+    if (-not $make) { Write-Host 'Позже: cru-edid-profile.ps1 -InputBin исходный.bin -FromProbe -Choose (шаг 11).'; return }
     $cruScript = Join-Path $PSScriptRoot 'cru-edid-profile.ps1'
     if (-not (Test-Path $cruScript)) { Write-Warning 'Рядом нет cru-edid-profile.ps1. Запустите подбор из папки tools репозитория.'; return }
     $srcFile = Join-Path $dataDir 'minibook-edid-source.txt'
@@ -239,7 +239,7 @@ if ($Probe) {
     if ($answer) { $src = $answer.Trim('"') }
     if (-not $src -or -not (Test-Path -LiteralPath $src)) { Write-Warning 'Файл не найден. Позже: cru-edid-profile.ps1 -InputBin файл.bin -FromProbe -Choose.'; return }
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $cruScript -InputBin $src -FromProbe -Choose
-    Write-Host 'Дальше: в CRU Import нового файла, restart64.exe (шаг 13).'
+    Write-Host 'Дальше: в CRU Import нового файла, restart64.exe (шаг 11).'
     return
 }
 if ($Set -gt 0) { Set-Rate $Set; return }

@@ -2,11 +2,11 @@
   Установщик и деинсталлятор набора для CHUWI MiniBook X (BIOS DNN20A V2.51).
 
   Что делает -Install (PowerShell от администратора, под вашей же учётной записью):
-    1. Проверяет BIOS (только DNN20A V2.51).
+    1. Проверяет BIOS (проверено на DNN20A V2.51; на другой версии выводит предупреждение и продолжает).
     2. Ставит PawnIO (драйвер доступа к EC и MSR), если его нет. Через winget; ID namazso.PawnIO ТРЕБУЕТ ПРОВЕРКИ.
     3. Находит LpcIO.bin и IntelMSR.bin рядом со скриптом. Если их нет, скачивает PawnIO.Modules 0.2.11 и сверяет
        SHA-256. Сумма взята из стороннего источника и НЕ проверена нами по GitHub: при несовпадении установка
-       остановится и попросит положить файлы вручную. Совместимость LpcIO.bin 0.2.11 с нашим скриптом не проверена.
+       остановится и попросит положить файлы вручную. Совместимость LpcIO.bin 0.2.11 с этим скриптом не проверена.
     4. Делает снимок настроек Windows, которые меняет значок (питание процессора, режим питания, закрытие крышки,
        яркость, частота экрана), в %LOCALAPPDATA%\MiniBook\minibook-backup.json. Уже существующий снимок не перезаписывается.
        Если значок запускали раньше, снимок содержит уже изменённые им значения.
@@ -194,7 +194,7 @@ if ($Status) {
 
 if ($Install) {
     $bios = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
-    if ($bios -ne 'DNN20A V2.51') { throw "Только для DNN20A V2.51, а здесь: $bios" }
+    if ($bios -ne 'DNN20A V2.51') { Write-Warning "BIOS $bios, а набор проверен на DNN20A V2.51. Возможны ошибки, которые не были учтены ранее. Установка продолжается." }
     foreach ($f in 'minibook-tray.ps1', 'refresh-rate.ps1', 'throttlestop-setup.ps1') {
         if (-not (Test-Path (Join-Path $here $f))) { throw "Рядом со скриптом нет $f. Запускайте setup.ps1 из папки tools репозитория." }
     }
@@ -220,7 +220,7 @@ if ($Install) {
     if ($LASTEXITCODE) { throw 'Не удалось создать задачу.' }
     Start-Sleep -Seconds 8
     if (Test-Running) { Say 'Готово: значок запущен, автозапуск настроен.' }
-    else { Say "Задача создана, но значок пока не запущен. Смотрите %LOCALAPPDATA%\MiniBook\minibook-limit.log и docs/11-install.md." }
+    else { Say "Задача создана, но значок пока не запущен. Смотрите %LOCALAPPDATA%\MiniBook\minibook-limit.log и docs/09-install.md." }
     return
 }
 
@@ -251,4 +251,4 @@ if ($Uninstall) {
     return
 }
 
-Say 'Укажите -Install, -Uninstall или -Status. Подробнее: docs/11-install.md'
+Say 'Укажите -Install, -Uninstall или -Status. Подробнее: docs/09-install.md'

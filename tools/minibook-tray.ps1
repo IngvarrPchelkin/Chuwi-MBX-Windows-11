@@ -19,8 +19,8 @@
   Для лимитов мощности, температуры и ватт: ещё IntelMSR.bin из того же архива PawnIO.Modules.
 
   Как устроен файл: разделы помечены строками "===== N. ... =====".
-  Что и куда пишется и как это откатить: docs/12-how-it-works.md
-  Установка и удаление: docs/11-install.md
+  Что и куда пишется и как это откатить: docs/10-how-it-works.md
+  Установка и удаление: docs/09-install.md
 #>
 #Requires -RunAsAdministrator
 param(
@@ -124,7 +124,7 @@ using System.Text;
 using System.Threading;
 
 // Всё общение с EC (ITE IT5570E) идёт через подписанный модуль LpcIO и порты SuperIO 0x2E/0x2F.
-// Разрешённые для записи адреса перечислены в Put, PutSmb и PutFan. Подробно: docs/12-how-it-works.md
+// Разрешённые для записи адреса перечислены в Put, PutSmb и PutFan. Подробно: docs/10-how-it-works.md
 public class MbEngine {
     const string Dll = @"C:\Program Files\PawnIO\PawnIOLib.dll";
     [DllImport(Dll)] static extern int pawnio_open(out IntPtr h);
@@ -724,7 +724,7 @@ public class MbScreen {
 [void][MbEngine]::SetProcessDPIAware()   # чтобы значок рисовался в настоящих пикселях
 
 # =====  3. Запуск: проверки и загрузка настроек  =====
-# Скрипт не работает, если EC не IT5570E или BIOS не DNN20A V2.51.
+# Другой BIOS: только предупреждение (один раз на версию). Другой чип EC: один раз спрашиваем подтверждение, потому что запись в чужой EC опасна.
 $single = New-Object System.Threading.Mutex($false, $mutexName)
 try { $mine = $single.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $mine = $true }
 if (-not $mine) {
@@ -743,9 +743,24 @@ if ((Test-Path $engine.LogFile) -and (Get-Item $engine.LogFile).Length -gt 20971
 }
 try {
     $engine.Open([IO.File]::ReadAllBytes($Module))
-    if ($engine.Read(0x2000) -ne 0x55 -or $engine.Read(0x2001) -ne 0x70) { throw 'Это не IT5570E.' }
     $bios = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
-    if ($bios -ne 'DNN20A V2.51') { throw "Только для DNN20A V2.51, а здесь: $bios" }
+    $ecMark = Join-Path $dataDir 'minibook-ec-confirmed.txt'
+    if ($engine.Read(0x2000) -ne 0x55 -or $engine.Read(0x2001) -ne 0x70) {
+        $engine.Log('Чип EC не IT5570E')
+        if (-not (Test-Path $ecMark)) {
+            $ans = [Windows.Forms.MessageBox]::Show("Чип EC не IT5570E: карта регистров может не подойти, запись в чужой EC опасна.`n`nВсё равно запустить? (на ваш риск)", 'MiniBook: предупреждение', 'YesNo', 'Warning', 'Button2')
+            if ($ans -ne 'Yes') { throw 'Запуск отменён: чип EC не IT5570E.' }
+            Set-Content $ecMark (Get-Date).ToString('s')
+        }
+    }
+    if ($bios -ne 'DNN20A V2.51') {
+        $engine.Log("Предупреждение: BIOS $bios, проверено на DNN20A V2.51")
+        $biosMark = Join-Path $dataDir 'minibook-bios-warned.txt'
+        if (-not ((Test-Path $biosMark) -and ((Get-Content $biosMark -ErrorAction SilentlyContinue) -eq $bios))) {
+            Set-Content $biosMark $bios
+            [void][Windows.Forms.MessageBox]::Show("BIOS $bios, а скрипт проверен на DNN20A V2.51. Возможны ошибки, которые не были учтены ранее. Значок продолжит работу.", 'MiniBook: предупреждение')
+        }
+    }
 } catch {
     $engine.Log("Не запустился: $($_.Exception.Message)")
     # сторож повторяет попытки, поэтому окно показываем один раз за вход
@@ -1726,7 +1741,7 @@ function Show-Stats {
     $f.Show()
 }
 
-# =====  9. Андервольт (на нашем ноутбуке процессор значение не принимает)  =====
+# =====  9. Андервольт (на ноутбуке процессор значение не принимает)  =====
 # ---- андервольт
 # метка на диске: если после изменения напряжения ноутбук завис, при следующем запуске не применяем
 $uvMarker = Join-Path $dataDir 'minibook-undervolt.pending'
@@ -1988,7 +2003,7 @@ function Show-Power {
     $info.Text = ('Сейчас в процессоре: {0:N0} / {1:N0} Вт.' -f $now1, $now2)
     if ($locked) { $info.Text += ' Регистр ЗАБЛОКИРОВАН до перезагрузки.' }
     if (Get-Process ThrottleStop -ErrorAction SilentlyContinue) { $info.Text += ' Запущен ThrottleStop: закройте его или снимите управление PL1/PL2 в окне TPL, иначе они будут спорить.' }
-    $info.Text += ' Действует меньший из этого и динамического лимита (виден в HWiNFO). Динамический значок менять не может: снизить мощность можно, поднять выше него нельзя.'
+    $info.Text += ' Действует меньший из этого и динамического лимита (виден в HWiNFO). Динамический значок менять не может: снизить мощность можно, поднять выше него нельзя. ThrottleStop поднимает ещё и MMIO-лимиты (Sync MMIO), значок их пока не меняет: для повышения PL1 и PL2 используйте ThrottleStop.'
     $f.Controls.Add($info)
     $apply = New-Object Windows.Forms.Button
     $apply.Text = 'Применить и запомнить'

@@ -1,7 +1,7 @@
 ﻿<#
   Единая точка входа: проверки системы и запуск остальных скриптов набора.
 
-  Каждый скрипт в этой папке работает и сам по себе (см. docs/12-how-it-works.md). Этот скрипт ничего нового не
+  Каждый скрипт в этой папке работает и сам по себе (см. docs/10-how-it-works.md). Этот скрипт ничего нового не
   делает: он проверяет, что можно продолжать, и вызывает нужный скрипт с нужными параметрами.
 
   Запуск (PowerShell от администратора, из папки tools):
@@ -54,12 +54,12 @@ function Test-System {
     Write-Host 'Проверка системы (ничего не меняет):'
     Add-Check 'PowerShell' $(if ($PSVersionTable.PSVersion -ge [version]'5.1') { 'ОК' } else { 'ОШИБКА' }) "$($PSVersionTable.PSVersion)"
     $build = [Environment]::OSVersion.Version.Build
-    Add-Check 'Windows' $(if ($build -ge 26100) { 'ОК' } elseif ($build -ge 22000) { 'ВНИМАНИЕ' } else { 'ОШИБКА' }) `
+    Add-Check 'Windows' $(if ($build -ge 26100) { 'ОК' } else { 'ВНИМАНИЕ' }) `
         "сборка $build (проверено на 26100; 22000 и выше это Windows 11)"
     $cs = Get-CimInstance Win32_ComputerSystem
     Add-Check 'Модель' $(if ("$($cs.Manufacturer) $($cs.Model)" -match 'CHUWI|MiniBook') { 'ОК' } else { 'ВНИМАНИЕ' }) "$($cs.Manufacturer) $($cs.Model)"
     $bios = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
-    Add-Check 'BIOS' $(if ($bios -eq 'DNN20A V2.51') { 'ОК' } else { 'ОШИБКА' }) "$bios (скрипты работают только с DNN20A V2.51)"
+    Add-Check 'BIOS' $(if ($bios -eq 'DNN20A V2.51') { 'ОК' } else { 'ВНИМАНИЕ' }) "$bios (проверено на DNN20A V2.51; на другой версии возможны ошибки, которые не были учтены ранее)"
     foreach ($f in 'setup.ps1', 'minibook-tray.ps1', 'refresh-rate.ps1', 'throttlestop-setup.ps1', 'check-status.ps1') {
         Add-Check "Файл $f" $(if (Test-Path (Join-Path $here $f)) { 'ОК' } else { 'ОШИБКА' }) $(if (Test-Path (Join-Path $here $f)) { 'есть' } else { 'нет рядом с minibook.ps1' })
     }
@@ -119,8 +119,8 @@ if ($Full) {
     if ($rc -ne 0) { exit $rc }
     Write-Host ''
     Write-Host 'Установка завершена. Дальше по желанию, каждое отдельно:'
-    Write-Host '  частота экрана:      refresh-rate.ps1 -List  (подбор: -Probe)   docs/13-refresh-rate.md'
-    Write-Host '  ThrottleStop:        throttlestop-setup.ps1 -Check              docs/12-how-it-works.md'
+    Write-Host '  частота экрана:      refresh-rate.ps1 -List  (подбор: -Probe)   docs/11-refresh-rate.md'
+    Write-Host '  ThrottleStop:        throttlestop-setup.ps1 -Check              docs/10-how-it-works.md'
     Write-Host '  отчёт о системе:     check-status.ps1'
     exit 0
 }

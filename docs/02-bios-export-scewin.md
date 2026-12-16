@@ -84,7 +84,7 @@ Options	=[00]Disabled	// Move "*" to the desired Option
 
 ### Таблица для Excel
 
-Готовая таблица для нашей версии BIOS: [`bios/DNN20A_V2.51_settings.xlsx`](../bios/DNN20A_V2.51_settings.xlsx). Шапка закреплена, по каждому столбцу есть фильтр.
+Готовая таблица для этой версии BIOS: [`bios/DNN20A_V2.51_settings.xlsx`](../bios/DNN20A_V2.51_settings.xlsx). Шапка закреплена, по каждому столбцу есть фильтр.
 
 Свою выгрузку превращает в такую же таблицу скрипт [`tools/nvram_to_csv.py`](../tools/nvram_to_csv.py) (нужен [`Python`](https://www.python.org/downloads/), дополнительные пакеты не нужны). Из папки репозитория:
 

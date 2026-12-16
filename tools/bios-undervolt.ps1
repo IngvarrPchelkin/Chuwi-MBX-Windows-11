@@ -14,6 +14,7 @@
     ... -File .\bios-undervolt.ps1 -Offset 30           # проверка
     ... -File .\bios-undervolt.ps1 -Offset 30 -Apply    # записать -30 мВ
     ... -File .\bios-undervolt.ps1 -Offset 0 -Apply     # убрать
+  На другой версии BIOS скрипт предупреждает и перед записью просит ввести YES (или -Force).
   Оно действует после каждой перезагрузки. Слишком большое значение может не дать ноутбуку загрузиться,
   поэтому скрипт не пишет больше 50 мВ.
 
@@ -22,7 +23,7 @@
   что ноутбук не загрузится. Без программатора восстановить его не получится.
 #>
 #Requires -RunAsAdministrator
-param([switch]$Apply, [switch]$Revert, [int]$Offset = -1)
+param([switch]$Apply, [switch]$Revert, [switch]$Force, [int]$Offset = -1)
 $ErrorActionPreference = 'Stop'
 if ($Offset -gt 50) { throw 'Не больше 50 мВ.' }
 if ($Revert) { $Offset = 0 }
@@ -30,7 +31,13 @@ Set-Location $PSScriptRoot
 
 if (-not (Test-Path .\SCEWIN_64.exe)) { throw 'Положите скрипт в папку, где лежит SCEWIN_64.exe.' }
 $bios = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
-if ($bios -ne 'DNN20A V2.51') { throw "Только для DNN20A V2.51, а здесь: $bios" }
+if ($bios -ne 'DNN20A V2.51') {
+    Write-Warning "BIOS $bios, а скрипт проверен на DNN20A V2.51. Возможны ошибки, которые не были учтены ранее."
+    if (($Apply -or $Revert) -and -not $Force) {
+        Write-Warning 'Это запись в настройки BIOS: на другой версии нумерация и значения могут отличаться, а восстановить ноутбук без программатора нельзя.'
+        if ((Read-Host 'Для записи введите YES (или запустите с -Force)') -ne 'YES') { Write-Host 'Отменено, ничего не записано.'; return }
+    }
+}
 
 # Token и Offset из выгрузки этой версии BIOS. Value: что нужно для андервольта и что было с завода
 $wanted = @(

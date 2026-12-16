@@ -198,7 +198,7 @@ $touched = $false
 try {
     if ($ec.Read(0x2000) -ne 0x55 -or $ec.Read(0x2001) -ne 0x70) { throw 'Это не IT5570E.' }
     $bios = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
-    if ($bios -ne 'DNN20A V2.51') { throw "Только для DNN20A V2.51, а здесь: $bios" }
+    if ($bios -ne 'DNN20A V2.51') { Write-Warning "BIOS $bios, а скрипт проверен на DNN20A V2.51. Возможны ошибки, которые не были учтены ранее." }
     if (-not (OnAc)) { throw 'Подключите зарядку.' }
     $start = Percent
     if ($start -lt 30) { throw "Нужно не меньше 30 %, сейчас $start %." }

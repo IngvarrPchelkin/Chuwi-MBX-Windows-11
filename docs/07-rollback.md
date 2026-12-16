@@ -1,4 +1,4 @@
-# 8. Как всё откатить
+# 7. Как всё откатить
 
 ## Одна настройка
 
@@ -27,7 +27,7 @@ powercfg /setactive scheme_current
 
 ThrottleStop — убрать автозапуск и перезагрузиться: лимиты вернутся к значениям драйвера Intel.
 ```powershell
-.\throttlestop-setup.ps1 -Uninstall -Path C:\ThrottleStop     # если ставили нашим скриптом
+.\throttlestop-setup.ps1 -Uninstall -Path C:\ThrottleStop     # если ставили скриптом
 schtasks /delete /tn "ThrottleStop" /f                         # если создавали задачу вручную
 ```
 
@@ -41,7 +41,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook.ps1 -Uninstall
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\minibook-tray.ps1 -Uninstall
 ```
-Перед этим выйдите из значка через меню. Полный порядок удаления: [шаг 11](11-install.md#удаление).
+Перед этим выйдите из значка через меню. Полный порядок удаления: [шаг 9](09-install.md#удаление).
 
 EC после этого работает как обычно. Режимы меняют активную схему электропитания: перед удалением выберите режим «Сбалансированный». Он снимает потолок частоты.
 
