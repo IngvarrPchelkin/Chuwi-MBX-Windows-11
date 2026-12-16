@@ -294,6 +294,7 @@ public class MbEngine {
     const int Normal = 0x645E, Learn = 0x647E;    // регистр 0x12: обычное значение и с битом LEARN
 
     public volatile bool AllowDischarge, Discharging;
+    public volatile int DischargeUp = 2, DischargeDown = 3;     // разряд начинается при лимит+Up и идёт до лимит-Down
     System.Diagnostics.Stopwatch learnClock = System.Diagnostics.Stopwatch.StartNew();
 
     void PutSmb(int addr, int val) {
@@ -481,14 +482,14 @@ public class MbEngine {
                 else if (from == 0 || from > limit - 5) { if (real <= limit - 5) Holding = false; }
                 else { if (real <= from) cycle = true; Holding = !cycle; }
 
-                // разряд от сети: начинаем при лимит+5 и выше, заканчиваем на лимит-5
+                // разряд от сети: начинаем при лимит+DischargeUp и выше, заканчиваем на лимит-DischargeDown (ниже порога возобновления заряда лимит-5, чтобы заряд не включался заново)
                 if (!Plugged) dischargeFailed = false;
                 bool can = AllowDischarge && Plugged && limit > 0 && !dischargeFailed;
-                int floor = Math.Max(limit - 5, 25);
+                int floor = Math.Max(limit - DischargeDown, 25);
                 if (Discharging && (!can || real <= floor)) {
                     DischargeStop();
                     Log("Разряд закончен: " + State());
-                } else if (!Discharging && can && real >= limit + 5 && real > floor) {
+                } else if (!Discharging && can && real >= limit + DischargeUp && real > floor) {
                     if (Smb(0xFF, -1) == 0x0010 && Smb(0x12, -1) == Normal) {
                         Discharging = true; dischargeFrom = real; dischargeSince = DateTime.Now;
                         Log("Разряд от сети до " + floor + " %: " + State());
@@ -754,7 +755,7 @@ Remove-Item $failMark -ErrorAction SilentlyContinue
 $st = @{ Limit = 80; Start = 0; Icon = 'ring'; HzAc = 0; HzDc = 0; BrightDc = 0; Pl1 = 0; Pl2 = 0
     Hud = $false; HudX = 40; HudY = 40; Calib = 0; HzSplit = $false; HzOne = 0; StayAwake = $false
     FanMode = 0; FanValue = 50; HudFields = 'temp,power,freq,fan,battery'; ChartFields = 'temp,power,rpm,battery'
-    Profiles = @(); LidBefore = -1; Discharge = $true; Uv = 0; UvStart = $false }
+    Profiles = @(); LidBefore = -1; Discharge = $true; DischargeUp = 2; DischargeDown = 3; Uv = 0; UvStart = $false }
 if (Test-Path $cfg) {
     try {
         $json = Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -767,6 +768,15 @@ $engine.Start_ = [int]$st.Start
 $engine.FanValue = [int]$st.FanValue
 $engine.FanMode = [int]$st.FanMode
 $engine.AllowDischarge = [bool]$st.Discharge
+$engine.DischargeUp = [Math]::Max(1, [Math]::Min(10, [int]$st.DischargeUp))
+$engine.DischargeDown = [Math]::Max(1, [Math]::Min(4, [int]$st.DischargeDown))     # не глубже 4: на лимит-5 заряд возобновляется
+# частоты, которых больше нет в списке драйвера (например, после смены EDID в CRU), сбрасываем
+$validHz = @([MbScreen]::Rates())
+if ($validHz.Count) {
+    foreach ($k in 'HzOne', 'HzAc', 'HzDc') {
+        if ([int]$st[$k] -and $validHz -notcontains [int]$st[$k]) { $engine.Log("Частоты $($st[$k]) Гц ($k) нет в списке драйвера, сброшена"); $st[$k] = 0 }
+    }
+}
 if (@('digits', 'bar', 'ring', 'cell', 'plate', 'pie') -notcontains $st.Icon) { $st.Icon = 'ring' }
 $st.Profiles = @($st.Profiles | Where-Object { $_ })
 
@@ -1190,6 +1200,12 @@ $autoItem = Add-Item $menu.Items 'Запускать при входе в Window
 }
 [void](Add-Item $menu.Items 'Открыть лог' $null { Start-Process notepad.exe $engine.LogFile })
 [void]$menu.Items.Add('-')
+[void](Add-Item $menu.Items 'Перезапустить значок' $null {
+    # новый экземпляр стартует через 5 секунд, когда старый уже вышел и освободил мьютекс; метку остановки не пишем
+    $restart = '--headless powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "Start-Sleep -Seconds 5; & ''{0}'' -Task -FromLogon"' -f $PSCommandPath
+    Start-Process conhost.exe -ArgumentList $restart -WindowStyle Hidden
+    [Windows.Forms.Application]::ExitThread()
+})
 [void](Add-Item $menu.Items 'Выход' $null {
     Set-Content $stopMark (Get-Date).ToString('s')
     [Windows.Forms.Application]::ExitThread()
