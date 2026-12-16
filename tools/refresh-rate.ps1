@@ -22,7 +22,7 @@
   Подбор (-Probe). Каждая частота включается временно (в реестр не пишется). Нажмите Y (или Enter), если картинка
   нормальная, N или Esc, если нет. Если ничего не нажать за -Seconds секунд (по умолчанию 10), частота считается
   плохой и прежняя возвращается сама: это как раз случай чёрного экрана. Результат сохраняется в
-  %LOCALAPPDATA%\minibook-refresh-good.json, и тогда -Toggle без -A и -B переключает между наименьшей и
+  %LOCALAPPDATA%\MiniBook\minibook-refresh-good.json, и тогда -Toggle без -A и -B переключает между наименьшей и
   наибольшей из «хороших». По умолчанию пробуются частоты не выше -To (115). Проверку после сна скрипт не делает:
   усыпите ноутбук и проверьте сами (см. docs/13-refresh-rate.md).
 
@@ -117,7 +117,14 @@ function Set-Rate([int]$hz) {
     Write-Host "Частота: $hz Гц."
 }
 
-$goodFile = Join-Path $env:LOCALAPPDATA 'minibook-refresh-good.json'
+# Все файлы набора (настройки, журналы, метки) лежат в %LOCALAPPDATA%\MiniBook; старые файлы из корня переносятся сюда
+$dataDir = Join-Path $env:LOCALAPPDATA 'MiniBook'
+if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+foreach ($old in Get-ChildItem $env:LOCALAPPDATA -Filter 'minibook-*' -File -ErrorAction SilentlyContinue) {
+    $new = Join-Path $dataDir $old.Name
+    if (-not (Test-Path $new)) { Move-Item $old.FullName $new -ErrorAction SilentlyContinue }
+}
+$goodFile = Join-Path $dataDir 'minibook-refresh-good.json'
 function Get-Good {
     if (-not (Test-Path $goodFile)) { return @() }
     try { @((Get-Content $goodFile -Raw | ConvertFrom-Json).Good | Where-Object { $rates -contains $_ }) } catch { @() }

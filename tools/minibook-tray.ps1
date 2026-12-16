@@ -39,8 +39,15 @@ $taskName = 'MiniBook charge limit'                 # запуск при вхо
 $watchName = 'MiniBook charge limit watchdog'       # сторож: раз в 5 минут поднимает значок, если он упал
 $mutexName = 'Global\MiniBookChargeLimit'          # занят, пока значок работает
 $stopName = 'Global\MiniBookChargeLimitStop'       # сигнал «выйди сам и верни всё на место»
-$stopMark = Join-Path $env:LOCALAPPDATA 'minibook-limit.stopped'
-$failMark = Join-Path $env:LOCALAPPDATA 'minibook-limit.failed'
+# Все файлы набора (настройки, журналы, метки) лежат в %LOCALAPPDATA%\MiniBook; старые файлы из корня переносятся сюда
+$dataDir = Join-Path $env:LOCALAPPDATA 'MiniBook'
+if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+foreach ($old in Get-ChildItem $env:LOCALAPPDATA -Filter 'minibook-*' -File -ErrorAction SilentlyContinue) {
+    $new = Join-Path $dataDir $old.Name
+    if (-not (Test-Path $new)) { Move-Item $old.FullName $new -ErrorAction SilentlyContinue }
+}
+$stopMark = Join-Path $dataDir 'minibook-limit.stopped'
+$failMark = Join-Path $dataDir 'minibook-limit.failed'
 # $true, если мьютекс освободился за отведённое время, то есть значок больше не работает
 function Wait-Free([int]$ms) {
     $m = New-Object System.Threading.Mutex($false, $mutexName)
@@ -71,14 +78,15 @@ function Register-Autostart([bool]$withWatchdog = $true) {
     $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
     $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
         -ExecutionTimeLimit ([TimeSpan]::Zero)
-    $argBase = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Task' -f $PSCommandPath
-    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "$argBase -FromLogon"
+    # conhost --headless: окно консоли не создаётся совсем (с одним -WindowStyle Hidden оно на миг мигает синим); требует проверки
+    $argBase = '--headless powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Task' -f $PSCommandPath
+    $a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "$argBase -FromLogon"
     $logon = New-ScheduledTaskTrigger -AtLogOn -User $user
     Register-ScheduledTask -TaskName $taskName -Action $a -Trigger $logon -Principal $p -Settings $s -Force | Out-Null
     Unregister-ScheduledTask -TaskName $watchName -Confirm:$false -ErrorAction SilentlyContinue
     if (-not $withWatchdog) { return }
     try {
-        $a2 = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "$argBase -FromWatchdog"
+        $a2 = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "$argBase -FromWatchdog"
         $every = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 5)
         Register-ScheduledTask -TaskName $watchName -Action $a2 -Trigger $every -Principal $p -Settings $s -Force | Out-Null
     } catch { Write-Warning "Сторож не создался ($($_.Exception.Message)). Работает только запуск при входе." }
@@ -721,9 +729,9 @@ if (-not $mine) {
 $stopEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $stopName)
 [void]$stopEvent.Reset()
 
-$cfg = Join-Path $env:LOCALAPPDATA 'minibook-limit.json'
+$cfg = Join-Path $dataDir 'minibook-limit.json'
 $engine = New-Object MbEngine
-$engine.LogFile = Join-Path $env:LOCALAPPDATA 'minibook-limit.log'
+$engine.LogFile = Join-Path $dataDir 'minibook-limit.log'
 # чтобы журнал не рос бесконечно: больше 2 МБ переносим в .old
 if ((Test-Path $engine.LogFile) -and (Get-Item $engine.LogFile).Length -gt 2097152) {
     Move-Item $engine.LogFile "$($engine.LogFile).old" -Force -ErrorAction SilentlyContinue
@@ -777,12 +785,12 @@ if (Test-Path $msrModule) {
 
 $icon = New-Object Windows.Forms.NotifyIcon
 $menu = New-Object Windows.Forms.ContextMenuStrip
-$history = Join-Path $env:LOCALAPPDATA 'minibook-runtime.csv'
+$history = Join-Path $dataDir 'minibook-runtime.csv'
 $script:test = $null
 $script:window = $null
 
 # =====  4. Меню значка: заряд  =====
-# Настройки значка хранятся в %LOCALAPPDATA%\minibook-limit.json
+# Настройки значка хранятся в %LOCALAPPDATA%\MiniBook\minibook-limit.json
 function Save-Settings {
     $st.Limit = $engine.Limit; $st.Start = $engine.Start_
     $st | ConvertTo-Json -Depth 5 | Set-Content $cfg -Encoding UTF8
@@ -1641,7 +1649,7 @@ function Show-Stats {
 # =====  9. Андервольт (на нашем ноутбуке процессор значение не принимает)  =====
 # ---- андервольт
 # метка на диске: если после изменения напряжения ноутбук завис, при следующем запуске не применяем
-$uvMarker = Join-Path $env:LOCALAPPDATA 'minibook-undervolt.pending'
+$uvMarker = Join-Path $dataDir 'minibook-undervolt.pending'
 $script:uvActive = 0
 $script:uvSince = $null
 if (Test-Path $uvMarker) {

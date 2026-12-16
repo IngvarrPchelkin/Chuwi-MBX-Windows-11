@@ -8,7 +8,7 @@
        SHA-256. Сумма взята из стороннего источника и НЕ проверена нами по GitHub: при несовпадении установка
        остановится и попросит положить файлы вручную. Совместимость LpcIO.bin 0.2.11 с нашим скриптом не проверена.
     4. Делает снимок настроек Windows, которые меняет значок (питание процессора, режим питания, закрытие крышки,
-       яркость, частота экрана), в %LOCALAPPDATA%\minibook-backup.json. Уже существующий снимок не перезаписывается.
+       яркость, частота экрана), в %LOCALAPPDATA%\MiniBook\minibook-backup.json. Уже существующий снимок не перезаписывается.
        Если значок запускали раньше, снимок содержит уже изменённые им значения.
     5. Копирует файлы в C:\Program Files\MiniBook (туда обычный пользователь писать не может: задача идёт с
        высшими правами, поэтому запускать её из папки пользователя нельзя).
@@ -41,7 +41,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
-$backup = Join-Path $env:LOCALAPPDATA 'minibook-backup.json'
+# Все файлы набора (настройки, журналы, метки) лежат в %LOCALAPPDATA%\MiniBook; старые файлы из корня переносятся сюда
+$dataDir = Join-Path $env:LOCALAPPDATA 'MiniBook'
+if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+foreach ($old in Get-ChildItem $env:LOCALAPPDATA -Filter 'minibook-*' -File -ErrorAction SilentlyContinue) {
+    $new = Join-Path $dataDir $old.Name
+    if (-not (Test-Path $new)) { Move-Item $old.FullName $new -ErrorAction SilentlyContinue }
+}
+$backup = Join-Path $dataDir 'minibook-backup.json'
 $pawnLib = Join-Path $env:ProgramFiles 'PawnIO\PawnIOLib.dll'
 $modulesUrl = 'https://github.com/namazso/PawnIO.Modules/releases/download/0.2.11/release_0_2_11.zip'
 $modulesSha = '43608cb89bc84247fef1368a139013f7d043e17db6d6c8dfc9b46bf0905a81f4'   # из стороннего источника, проверить
@@ -213,7 +220,7 @@ if ($Install) {
     if ($LASTEXITCODE) { throw 'Не удалось создать задачу.' }
     Start-Sleep -Seconds 8
     if (Test-Running) { Say 'Готово: значок запущен, автозапуск настроен.' }
-    else { Say "Задача создана, но значок пока не запущен. Смотрите %LOCALAPPDATA%\minibook-limit.log и docs/11-install.md." }
+    else { Say "Задача создана, но значок пока не запущен. Смотрите %LOCALAPPDATA%\MiniBook\minibook-limit.log и docs/11-install.md." }
     return
 }
 
@@ -234,7 +241,8 @@ if ($Uninstall) {
     foreach ($f in $files) { Remove-Item (Join-Path $Dir $f) -ErrorAction SilentlyContinue }
     if ((Test-Path $Dir) -and -not (Get-ChildItem $Dir -Force)) { Remove-Item $Dir }
     elseif (Test-Path $Dir) { Say "В $Dir остались посторонние файлы, папку не трогаю." }
-    foreach ($f in $userFiles) { Remove-Item (Join-Path $env:LOCALAPPDATA $f) -ErrorAction SilentlyContinue }
+    foreach ($f in $userFiles) { Remove-Item (Join-Path $dataDir $f) -ErrorAction SilentlyContinue }
+    if ((Test-Path $dataDir) -and -not (Get-ChildItem $dataDir -Force)) { Remove-Item $dataDir }
     if ($RemovePawnIO) {
         if (Get-Command winget -ErrorAction SilentlyContinue) { winget uninstall --id namazso.PawnIO --exact }
         else { Say 'Нет winget: удалите PawnIO через «Приложения».' }

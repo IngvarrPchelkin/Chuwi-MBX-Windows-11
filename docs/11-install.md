@@ -56,7 +56,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Status      # �
 | Сообщение о `LpcIO.bin` | Файл должен лежать в той же папке, что и `minibook-tray.ps1` |
 | «Только для DNN20A V2.51» | У вас другая версия BIOS. Не обходите проверку |
 | «Лимитер уже запущен» | Значок уже работает, ищите его в трее |
-| Другое | Откройте лог `%LOCALAPPDATA%\minibook-limit.log` и приложите его к Issue ([как](../CONTRIBUTING.md)) |
+| Другое | Откройте лог `%LOCALAPPDATA%\MiniBook\minibook-limit.log` и приложите его к Issue ([как](../CONTRIBUTING.md)) |
 
 ## Обновление
 
@@ -85,7 +85,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Status      # �
    Если автозапуск не включали, команда сообщит, что задача не найдена. Это нормально.
 4. Удалите настройки и логи:
    ```powershell
-   Remove-Item "$env:LOCALAPPDATA\minibook-*"
+   Remove-Item "$env:LOCALAPPDATA\MiniBook" -Recurse   # и старые minibook-* в корне, если остались
    ```
 5. Удалите папку. PawnIO удаляется через «Параметры → Приложения», если не нужен другим программам.
 

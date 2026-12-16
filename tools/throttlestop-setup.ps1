@@ -21,7 +21,7 @@
     .\throttlestop-setup.ps1 -Install -Path C:\TS -Expected -80  # задача при входе: запуск, пауза, проверка, журнал
     .\throttlestop-setup.ps1 -Install -Path C:\TS -Ini .\my.ini  # то же, плюс положить ваш ThrottleStop.ini (старый сохранится)
     .\throttlestop-setup.ps1 -Uninstall -Path C:\TS              # убрать задачу и вернуть прежний ini, если он был
-  Журнал: %LOCALAPPDATA%\minibook-throttlestop.log. Задача: «MiniBook ThrottleStop».
+  Журнал: %LOCALAPPDATA%\MiniBook\minibook-throttlestop.log. Задача: «MiniBook ThrottleStop».
 
   Не включайте одновременно ThrottleStop и пункт «Андервольт» или лимиты мощности в minibook-tray.ps1:
   оба пишут в одни и те же регистры, победит тот, кто писал последним.
@@ -41,7 +41,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $task = 'MiniBook ThrottleStop'
-$log = Join-Path $env:LOCALAPPDATA 'minibook-throttlestop.log'
+# Все файлы набора (настройки, журналы, метки) лежат в %LOCALAPPDATA%\MiniBook; старые файлы из корня переносятся сюда
+$dataDir = Join-Path $env:LOCALAPPDATA 'MiniBook'
+if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }
+foreach ($old in Get-ChildItem $env:LOCALAPPDATA -Filter 'minibook-*' -File -ErrorAction SilentlyContinue) {
+    $new = Join-Path $dataDir $old.Name
+    if (-not (Test-Path $new)) { Move-Item $old.FullName $new -ErrorAction SilentlyContinue }
+}
+$log = Join-Path $dataDir 'minibook-throttlestop.log'
 function Log([string]$t) {
     $line = '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $t
     Add-Content -Path $log -Value $line -Encoding UTF8
@@ -138,9 +145,9 @@ if ($Install) {
     }
     # задача лежит рядом с ThrottleStop.exe; сам скрипт и IntelMSR.bin должны остаться на месте
     $user = "$env:USERDOMAIN\$env:USERNAME"
-    $arg = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Run -Path "{1}" -DelaySec {2} -Module "{3}"' -f $PSCommandPath, $dir, $DelaySec, $Module
+    $arg = '--headless powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Run -Path "{1}" -DelaySec {2} -Module "{3}"' -f $PSCommandPath, $dir, $DelaySec, $Module
     if ($null -ne $Expected) { $arg += " -Expected $Expected" }
-    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+    $a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument $arg
     $t = New-ScheduledTaskTrigger -AtLogOn -User $user
     $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
     $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
