@@ -121,3 +121,4 @@
 - [ ] Проверить предупреждения вместо отказа на другой версии BIOS (`setup.ps1`, значок, `learn-test.ps1`, `bios-undervolt.ps1` просит YES или `-Force`).
 - [ ] Идея: интеграция значка и показаний (температура, обороты, ватты, заряд) с [TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) и [TrafficMonitorPlugins](https://github.com/zhongyang219/TrafficMonitorPlugins). Не начато, подробности позже.
 - [ ] Для Linux-версии набора: см. список проектов в README (планшетный режим, поворот экрана, `ec_sys`).
+- [ ] Проверить `tablet-keyboard.ps1` (список устройств, `-Disable`, остаётся ли клавиатура при складывании, `-Restore`); при неудаче проверить `INT33D3` / `PNP0C60` ([шаг 12](12-tablet-mode.md)).
