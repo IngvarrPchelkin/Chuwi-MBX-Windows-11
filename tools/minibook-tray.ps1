@@ -767,7 +767,7 @@ $engine.Start_ = [int]$st.Start
 $engine.FanValue = [int]$st.FanValue
 $engine.FanMode = [int]$st.FanMode
 $engine.AllowDischarge = [bool]$st.Discharge
-if (@('digits', 'bar', 'ring') -notcontains $st.Icon) { $st.Icon = 'ring' }
+if (@('digits', 'bar', 'ring', 'cell', 'plate', 'pie') -notcontains $st.Icon) { $st.Icon = 'ring' }
 $st.Profiles = @($st.Profiles | Where-Object { $_ })
 
 # IntelMSR.bin нужен только для мощности, температуры и лимитов; без него остальное работает
@@ -1098,7 +1098,11 @@ $hudMenu.add_DropDownOpening({
 [void](Add-Item $menu.Items 'Батарея и тест автономности...' $null { Show-Battery })
 $styleMenu = Add-Item $menu.Items 'Вид значка' $null $null
 $styles = @()
-foreach ($p in @(@('digits', 'А: цифры'), @('bar', 'Б: цифры и полоска'), @('ring', 'В: кольцо'))) {
+$styleList = @(
+    @('digits', 'А: цифры'), @('bar', 'Б: цифры и полоска'), @('ring', 'В: кольцо'),
+    @('cell', 'Г: батарейка'), @('plate', 'Д: цифры на цветной плашке'), @('pie', 'Е: сектор')
+)
+foreach ($p in $styleList) {
     $styles += Add-Item $styleMenu.DropDownItems $p[1] $p[0] {
         param($sender, $e) $st.Icon = [string]$sender.Tag; Save-Settings; $script:shown = ''; Update-Icon
     }
@@ -1372,6 +1376,33 @@ function Update-Icon {
             $g.FillRectangle($track, 0, $n - $h, $n, $h)
             $g.FillRectangle($brush, 0, $n - $h, [int][Math]::Round($n * $value / 100), $h)
         }
+        'cell' {
+            # вертикальная батарейка: контур цвета текста, уровень цветом состояния
+            $w = [Math]::Max(1.2, $n * 0.08)
+            $pen = New-Object Drawing.Pen $ink, $w
+            $bx = [float]($n * 0.2); $by = [float]($n * 0.16); $bw = [float]($n * 0.6); $bh = [float]($n * 0.82)
+            $g.FillRectangle($white, [float]($n * 0.38), [float]0, [float]($n * 0.24), [float]($n * 0.18))
+            $g.DrawRectangle($pen, [float]($bx + $w / 2), [float]($by + $w / 2), [float]($bw - $w), [float]($bh - $w))
+            $inH = [float](($bh - 2 * $w - 1) * $value / 100)
+            if ($inH -gt 0) { $g.FillRectangle($brush, [float]($bx + $w + 0.5), [float]($by + $bh - $w - 0.5 - $inH), [float]($bw - 2 * $w - 1), $inH) }
+            $pen.Dispose()
+        }
+        'plate' {
+            # цветная плашка с цифрами: состояние видно по цвету всего значка
+            $path = New-RoundPath 0 0 $n $n ($n * 0.22)
+            $g.FillPath($brush, $path)
+            $lum = 0.299 * $color.R + 0.587 * $color.G + 0.114 * $color.B
+            $textBrush = New-Object Drawing.SolidBrush $(if ($lum -gt 140) { [Drawing.Color]::FromArgb(20, 20, 20) } else { [Drawing.Color]::White })
+            Add-Digits $g $textBrush $value ($n / 2) ($n / 2) ($n * 0.9) ($n * 0.7)
+            $path.Dispose(); $textBrush.Dispose()
+        }
+        'pie' {
+            # круг-сектор: заполнено столько, сколько заряда
+            $d = [float]($n - 2)
+            $g.FillEllipse($track, [float]1, [float]1, $d, $d)
+            if ($value -ge 100) { $g.FillEllipse($brush, [float]1, [float]1, $d, $d) }
+            elseif ($value -gt 0) { $g.FillPie($brush, [float]1, [float]1, $d, $d, [float]-90, [float](3.6 * $value)) }
+        }
         default {
             $w = [Math]::Max(1.6, $n * 0.085)
             $pen = New-Object Drawing.Pen $track, $w
@@ -1387,6 +1418,17 @@ function Update-Icon {
     if ($script:handle -ne [IntPtr]::Zero) { [void][MbEngine]::DestroyIcon($script:handle) }
     $script:handle = $new
     $brush.Dispose(); $white.Dispose(); $track.Dispose(); $g.Dispose(); $bmp.Dispose()
+}
+# прямоугольник со скруглёнными углами
+function New-RoundPath([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
+    $p = New-Object Drawing.Drawing2D.GraphicsPath
+    $d = $r * 2
+    $p.AddArc($x, $y, $d, $d, 180, 90)
+    $p.AddArc($x + $w - $d, $y, $d, $d, 270, 90)
+    $p.AddArc($x + $w - $d, $y + $h - $d, $d, $d, 0, 90)
+    $p.AddArc($x, $y + $h - $d, $d, $d, 90, 90)
+    $p.CloseFigure()
+    $p
 }
 # цифры, вписанные в прямоугольник с центром (cx, cy); чуть вытягиваются по высоте, если так крупнее
 function Add-Digits($g, $brush, [int]$value, [float]$cx, [float]$cy, [float]$maxW, [float]$maxH) {

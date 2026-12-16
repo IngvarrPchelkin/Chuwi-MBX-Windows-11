@@ -11,6 +11,8 @@
 частота выходит за него. DisplayID не разбирается.
 Родная частота панели MiniBook X по таймингам из VBT: 50 Гц (клок 136887 кГц, htotal 1268, vtotal 2159).
 Формула: клок (кГц) = Гц x htotal x vtotal / 1000. Дробные частоты допустимы: -AddHz 60.5,66,80.25.
+Частоты задаются одним из способов: -AddHz (список), -Range (диапазон с шагом -Step) или -FromProbe (хорошие частоты из
+refresh-rate.ps1 -Probe, с отбором через -Keep или -Choose). Без этих параметров скрипт только показывает содержимое файла.
 
 Скрипт первоначально составлен Claude в Perplexity по запросу автора репозитория; здесь переведён и дополнен
 выводом идентификации панели. Применение файла делается вручную в CRU (Import) и restart64.exe, см. docs/13-refresh-rate.md.
@@ -18,33 +20,38 @@
 
 .EXAMPLE
 .\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin
+(только показать найденные тайминги 1200x1920 и частоты, ничего не создавать)
 .EXAMPLE
-.\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -AddHz 75 -OutputBin .\chuwi-test-75.bin
+.\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -Range 30-145 -OutputBin .\chuwi-30-145.bin
+(полный набор для подбора: 30-145 Гц с шагом 5, -Step меняет шаг)
 .EXAMPLE
-.\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -AddHz 55,60,65,70,75,80,85,90,95,100,105,110,115 -AllowAbove90 -OutputBin .\chuwi-50-115.bin
+.\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -FromProbe -Choose -OutputBin .\chuwi-final.bin
+(итоговый файл по результатам refresh-rate.ps1 -Probe; -Choose спросит, какие из хороших частот оставить)
+.EXAMPLE
+.\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -FromProbe -Keep 30-50,75 -OutputBin .\chuwi-final.bin
+(то же без вопросов: оставить хорошие частоты из диапазона 30-50 и 75)
 .EXAMPLE
 .\cru-edid-profile.ps1 -InputBin .\chuwi-original.bin -SourceHz 50 -AddHz 60.5,66,80.25,91 -OutputBin .\chuwi-forum.bin
 .NOTES
--Separate создаёт отдельный файл на каждую частоту: имя-95.bin, имя-100.bin и так далее.
+Всегда делайте файл из исходной (заводской) выгрузки EDID, а не из уже изменённой: так в итоге останутся только нужные частоты.
 Блоки EDID: https://learn.microsoft.com/en-us/windows-hardware/drivers/display/overriding-monitor-edids
 Формат DTD: https://en.wikipedia.org/wiki/Extended_Display_Identification_Data
 #>
-[CmdletBinding(DefaultParameterSetName = 'Inspect')]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [string]$InputBin,
-    [Parameter(ParameterSetName = 'Generate')]
     [ValidateRange(1, 200)]
     [double]$SourceHz,
-    [Parameter(Mandatory, ParameterSetName = 'Generate')]
-    [ValidateRange(40, 150)]
+    [ValidateRange(30, 150)]
     [double[]]$AddHz,
-    [Parameter(Mandatory, ParameterSetName = 'Generate')]
-    [string]$OutputBin,
-    [Parameter(ParameterSetName = 'Generate')]
-    [switch]$AllowAbove90,
-    [Parameter(ParameterSetName = 'Generate')]
-    [switch]$Separate
+    [string]$Range,
+    [ValidateRange(0.5, 50)]
+    [double]$Step = 5,
+    [switch]$FromProbe,
+    [string]$Keep,
+    [switch]$Choose,
+    [string]$OutputBin
 )
 
 $ErrorActionPreference = 'Stop'
@@ -130,7 +137,8 @@ if ($displayId) {
 if ($timings.Count -eq 0) {
     throw 'В базовом блоке и блоках CTA нет прогрессивного DTD 1200x1920. Посмотрите активный тайминг в CRU или пришлите выгрузку.'
 }
-if ($PSCmdlet.ParameterSetName -eq 'Inspect') {
+$generate = $PSBoundParameters.ContainsKey('AddHz') -or $Range -or $FromProbe
+if (-not $generate) {
     Write-Host 'Найденные тайминги 1200x1920 (Location: где лежит; ClockMHz: клок; Hz: частота кадров):'
     $timings | Select-Object Location, HTotal, VTotal, ClockMHz, @{
         Name = 'Hz'; Expression = { [math]::Round($_.ExactHz, 4) }
@@ -151,13 +159,46 @@ if ($PSBoundParameters.ContainsKey('SourceHz')) {
 if ($matchesHz.Count -ne 1) {
     throw 'Исходный тайминг не найден или неоднозначен. Сначала запустите без -SourceHz, затем выберите единственный с -SourceHz.'
 }
-if (-not $AllowAbove90 -and @($AddHz | Where-Object { $_ -gt 90 }).Count -gt 0) {
-    throw 'Частоты выше 90 Гц это разгон матрицы. Добавьте -AllowAbove90 (лучше ещё и -Separate). Файл не создан.'
+# Составляем список частот: -AddHz, -Range или хорошие из -Probe
+function ConvertTo-Number([string]$s) { [double]::Parse($s.Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture) }
+# '30-50,75' -> диапазоны и отдельные значения (дробные через точку); возвращает пары (от, до)
+function Read-HzSpec([string]$spec) {
+    foreach ($tok in ($spec -split '[,;\s]+' | Where-Object { $_ })) {
+        if ($tok -match '^(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)$') { , @((ConvertTo-Number $Matches[1]), (ConvertTo-Number $Matches[2])) }
+        elseif ($tok -match '^\d+(?:\.\d+)?$') { $n = ConvertTo-Number $tok; , @($n, $n) }
+        else { throw "Не понял «$tok». Пример: 30-50,75" }
+    }
+}
+$wanted = @()
+if ($PSBoundParameters.ContainsKey('AddHz')) { $wanted += @($AddHz) }
+if ($Range) {
+    $pairs = @(Read-HzSpec $Range)
+    if ($pairs.Count -ne 1 -or $pairs[0][0] -eq $pairs[0][1]) { throw 'Для -Range нужен один диапазон вида 30-145.' }
+    for ($f = $pairs[0][0]; $f -le $pairs[0][1] + 0.0001; $f += $Step) { $wanted += [math]::Round($f, 3) }
+}
+if ($FromProbe) {
+    $probeFile = Join-Path (Join-Path $env:LOCALAPPDATA 'MiniBook') 'minibook-refresh-good.json'
+    if (-not (Test-Path $probeFile)) { throw "Нет результатов подбора ($probeFile). Сначала: refresh-rate.ps1 -Probe." }
+    $goodHz = @((Get-Content $probeFile -Raw | ConvertFrom-Json).Good | ForEach-Object { [double]$_ })
+    if (-not $goodHz) { throw 'В результатах подбора нет хороших частот.' }
+    Write-Host ('Хорошие частоты по результатам подбора: ' + ($goodHz -join ', '))
+    if ($Choose -and -not $Keep) { $Keep = Read-Host 'Какие оставить? Enter = все, или список и диапазоны (например 30-50,75)' }
+    if ($Keep) {
+        $pairs = @(Read-HzSpec $Keep)
+        $goodHz = @($goodHz | Where-Object { $hzNow = $_; @($pairs | Where-Object { $hzNow -ge $_[0] - 0.01 -and $hzNow -le $_[1] + 0.01 }).Count -gt 0 })
+        if (-not $goodHz) { throw 'Из выбранного ничего нет среди хороших частот. Файл не создан.' }
+    }
+    $wanted += $goodHz
+}
+$wanted = @($wanted | Where-Object { $_ -ge 30 -and $_ -le 150 })
+if (-not $wanted) { throw 'Нет частот в диапазоне 30-150 Гц. Файл не создан.' }
+if (@($wanted | Where-Object { $_ -gt 90 }).Count -gt 0) {
+    Write-Warning 'Частоты выше 90 Гц это разгон матрицы: на ноутбуке автора выше 115 Гц были полосы и мерцание.'
 }
 $template = $matchesHz[0]
 $pixels = [double]$template.HTotal * $template.VTotal
 $plan = @()
-foreach ($hz in ($AddHz | Sort-Object -Unique)) {
+foreach ($hz in ($wanted | Sort-Object -Unique)) {
     $units = [int][math]::Round($hz * $pixels / 10000.0)
     if ($units -lt 1 -or $units -gt 65535) { throw "Частоту $hz Гц нельзя записать в DTD." }
     $actual = ($units * 10000.0) / $pixels
@@ -175,23 +216,12 @@ foreach ($hz in ($AddHz | Sort-Object -Unique)) {
 }
 if ($plan.Count -eq 0) { throw 'Запрошенные частоты уже есть в DTD базового блока и блоков CTA. Файл не создан.' }
 
+if (-not $OutputBin) {
+    $OutputBin = Join-Path (Split-Path -Parent $file.FullName) ('{0}-{1}-{2}.bin' -f $file.BaseName, [int]($plan | Measure-Object RequestedHz -Minimum).Minimum, [int]($plan | Measure-Object RequestedHz -Maximum).Maximum)
+}
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputBin)
 if ([IO.Path]::GetExtension($output) -ne '.bin') { throw 'У выходного файла должно быть расширение .bin.' }
-$jobs = @()
-if ($Separate) {
-    $stem = [IO.Path]::Combine([IO.Path]::GetDirectoryName($output), [IO.Path]::GetFileNameWithoutExtension($output))
-    foreach ($item in $plan) {
-        $label = ('{0}' -f $item.RequestedHz).Replace(',', '.').Replace('.', '_')
-        $jobs += [pscustomobject]@{ Path = "$stem-$label.bin"; Items = @($item) }
-    }
-} else {
-    $jobs += [pscustomobject]@{ Path = $output; Items = $plan }
-}
-foreach ($job in $jobs) {
-    if (Test-Path -LiteralPath $job.Path) {
-        throw "Файл уже существует: $($job.Path). Выберите другое имя; ничего не записано."
-    }
-}
+if (Test-Path -LiteralPath $output) { throw "Файл уже существует: $output. Выберите другое имя; ничего не записано." }
 
 function Update-Checksums([byte[]]$Bytes) {
     for ($block = 0; $block -lt $Bytes.Length; $block += 128) {
@@ -298,13 +328,11 @@ function New-Profile($Items) {
     [pscustomobject]@{ Bytes = $copy; Notes = $notes }
 }
 
-foreach ($job in $jobs) {
-    $result = New-Profile $job.Items
-    $stream = [IO.File]::Open($job.Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-    try { $stream.Write($result.Bytes, 0, $result.Bytes.Length) }
-    finally { $stream.Dispose() }
-    Write-Host "Создан $($job.Path)"
-    $result.Notes | Sort-Object -Unique | ForEach-Object { Write-Host "  $_" }
-    $job.Items | Select-Object RequestedHz, EncodedHz, ClockMHz | Format-Table -AutoSize
-}
+$result = New-Profile $plan
+$stream = [IO.File]::Open($output, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+try { $stream.Write($result.Bytes, 0, $result.Bytes.Length) }
+finally { $stream.Dispose() }
+Write-Host "Создан $output"
+$result.Notes | Sort-Object -Unique | ForEach-Object { Write-Host "  $_" }
+$plan | Select-Object RequestedHz, EncodedHz, ClockMHz | Format-Table -AutoSize
 Write-Host 'Настройки Windows не менялись. Сохраните исходную выгрузку; импортируйте новый файл только для той же встроенной панели.'

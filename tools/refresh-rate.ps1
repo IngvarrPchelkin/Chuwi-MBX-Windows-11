@@ -14,16 +14,16 @@
     .\refresh-rate.ps1 -Toggle               # переключить между наименьшей и наибольшей
     .\refresh-rate.ps1 -Toggle -A 60 -B 120  # переключать между 60 и 120
     .\refresh-rate.ps1 -Probe               # подбор: пробует частоты по очереди, сам возвращает прежнюю
-    .\refresh-rate.ps1 -Probe -To 100 -Seconds 15
-    .\refresh-rate.ps1 -Probe -Rates 66,75,91
+    .\refresh-rate.ps1 -Probe -From 30 -To 100 -Seconds 8
+    .\refresh-rate.ps1 -Probe -Only 66,75,91
     .\refresh-rate.ps1 -Shortcut             # ярлык «Герцовка» на рабочем столе, горячие клавиши Ctrl+Alt+H
     .\refresh-rate.ps1 -RemoveShortcut       # удалить ярлык
 
   Подбор (-Probe). Каждая частота включается временно (в реестр не пишется). Нажмите Y (или Enter), если картинка
-  нормальная, N или Esc, если нет. Если ничего не нажать за -Seconds секунд (по умолчанию 10), частота считается
+  нормальная, N или Esc, если нет. Если ничего не нажать за -Seconds секунд (по умолчанию 5), частота считается
   плохой и прежняя возвращается сама: это как раз случай чёрного экрана. Результат сохраняется в
   %LOCALAPPDATA%\MiniBook\minibook-refresh-good.json, и тогда -Toggle без -A и -B переключает между наименьшей и
-  наибольшей из «хороших». По умолчанию пробуются частоты не выше -To (115). Проверку после сна скрипт не делает:
+  наибольшей из «хороших». По умолчанию пробуются все частоты из списка драйвера (ограничить: -From, -To, -Only). Проверку после сна скрипт не делает:
   усыпите ноутбук и проверьте сами (см. docs/13-refresh-rate.md).
 
   Откат: -Set с прежним значением. Что менять скрипт не умеет: разрешение, масштаб, поворот.
@@ -38,9 +38,10 @@ param(
     [switch]$RemoveShortcut,
     [string]$Hotkey = 'CTRL+ALT+H',
     [switch]$Probe,
-    [int[]]$Rates,
-    [int]$To = 115,
-    [int]$Seconds = 10
+    [int[]]$Only,
+    [int]$From = 0,
+    [int]$To = 200,
+    [int]$Seconds = 5
 )
 $ErrorActionPreference = 'Stop'
 $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Герцовка.lnk'
@@ -105,12 +106,12 @@ public class MbRefresh {
 }
 '@
 
-$rates = [MbRefresh]::Rates()
+$modes = [MbRefresh]::Rates()
 $now = [MbRefresh]::Current()
-if (-not $rates) { throw 'Не удалось получить список частот.' }
+if (-not $modes) { throw 'Не удалось получить список частот.' }
 
 function Set-Rate([int]$hz) {
-    if ($rates -notcontains $hz) { throw "Частоты $hz Гц нет в списке: $($rates -join ', ')" }
+    if ($modes -notcontains $hz) { throw "Частоты $hz Гц нет в списке: $($modes -join ', ')" }
     if ($hz -eq [MbRefresh]::Current()) { Write-Host "Уже $hz Гц."; return }
     $rc = [MbRefresh]::Apply($hz, $true)
     if ($rc -ne 0) { throw "Windows не приняла $hz Гц (код $rc)." }
@@ -127,17 +128,17 @@ foreach ($old in Get-ChildItem $env:LOCALAPPDATA -Filter 'minibook-*' -File -Err
 $goodFile = Join-Path $dataDir 'minibook-refresh-good.json'
 function Get-Good {
     if (-not (Test-Path $goodFile)) { return @() }
-    try { @((Get-Content $goodFile -Raw | ConvertFrom-Json).Good | Where-Object { $rates -contains $_ }) } catch { @() }
+    try { @((Get-Content $goodFile -Raw | ConvertFrom-Json).Good | Where-Object { $modes -contains $_ }) } catch { @() }
 }
 
 if ($Probe) {
     $orig = $now
-    $list = if ($Rates) { @($Rates | Sort-Object -Unique) } else { @($rates | Where-Object { $_ -le $To }) }
+    $queue = if ($Only) { @($Only | Sort-Object -Unique) } else { @($modes | Where-Object { $_ -ge $From -and $_ -le $To }) }
     $good = @(); $bad = @()
     Write-Host ("Подбор частоты. Сейчас {0} Гц. Y или Enter: нормально. N или Esc: плохо. Без нажатия через {1} с частота считается плохой." -f $orig, $Seconds)
     try { [void][Console]::KeyAvailable } catch { throw 'Нужно обычное окно PowerShell, а не ISE или перенаправленный ввод.' }
-    foreach ($hz in $list) {
-        if ($rates -notcontains $hz) { Write-Host "$hz Гц: такой частоты нет в списке, пропускаю."; continue }
+    foreach ($hz in $queue) {
+        if ($modes -notcontains $hz) { Write-Host "$hz Гц: такой частоты нет в списке, пропускаю."; continue }
         Write-Host -NoNewline ("{0} Гц ... " -f $hz)
         if ([MbRefresh]::Apply($hz, $false) -ne 0) { Write-Host 'Windows не приняла.'; $bad += $hz; continue }
         $verdict = $null
@@ -159,18 +160,20 @@ if ($Probe) {
     @{ Date = (Get-Date).ToString('s'); Good = $good; Bad = $bad } | ConvertTo-Json | Set-Content $goodFile -Encoding UTF8
     Write-Host ("Хорошие: {0}" -f $(if ($good) { $good -join ', ' } else { 'нет' }))
     Write-Host ("Плохие: {0}" -f $(if ($bad) { $bad -join ', ' } else { 'нет' }))
-    Write-Host "Сохранено: $goodFile. Теперь усыпите ноутбук и проверьте хорошие частоты после пробуждения: часть частот вылетает именно после сна."
+    Write-Host "Сохранено: $goodFile."
+    Write-Host 'Дальше: усыпите ноутбук и проверьте хорошие частоты после пробуждения (часть вылетает именно после сна).'
+    Write-Host 'Итоговый файл только с нужными частотами: cru-edid-profile.ps1 -InputBin исходный.bin -SourceHz 50 -FromProbe -Choose (шаг 13).'
     return
 }
 if ($Set -gt 0) { Set-Rate $Set; return }
 if ($Toggle) {
     $g = Get-Good
-    if ($A -le 0) { $A = if ($g.Count -ge 2) { ($g | Measure-Object -Minimum).Minimum } else { $rates[0] } }
-    if ($B -le 0) { $B = if ($g.Count -ge 2) { ($g | Measure-Object -Maximum).Maximum } else { $rates[-1] } }
+    if ($A -le 0) { $A = if ($g.Count -ge 2) { ($g | Measure-Object -Minimum).Minimum } else { $modes[0] } }
+    if ($B -le 0) { $B = if ($g.Count -ge 2) { ($g | Measure-Object -Maximum).Maximum } else { $modes[-1] } }
     Set-Rate $(if ($now -eq $B) { $A } else { $B })
     return
 }
 # по умолчанию показать
-Write-Output ("Сейчас: {0} Гц. Доступно: {1}" -f $now, ($rates -join ', '))
+Write-Output ("Сейчас: {0} Гц. Доступно: {1}" -f $now, ($modes -join ', '))
 $g = Get-Good
 if ($g.Count) { Write-Output ("Хорошие по результатам подбора: {0}" -f ($g -join ', ')) }
