@@ -8,6 +8,12 @@
 |---|---|---|
 | [fstanis/chuwi-minibook](https://github.com/fstanis/chuwi-minibook) | исследование для Linux: регистр EC для разблокировки BIOS, CFG Lock, Tcc Offset, S0ix, thermald, VBT-патч частоты и поворота | наша основа ([благодарности](../README.md#благодарности-и-полезные-ссылки)). Не перепроверялось заново |
 | [sonnyp/linux-minibook-x](https://github.com/sonnyp/linux-minibook-x) | таблица поддержки Linux: экран, поворот, яркость, акселерометр | подтверждает штатные 50 Гц и что в Windows удавалось 60 и 90 Гц; переключатель планшетного режима на Linux не работает |
+| [greymouser/minibook-x-tools](https://github.com/greymouser/minibook-x-tools) | Linux: планшетный режим по двум акселерометрам; скрипт записи байта EC `0xF0` (разблокировка BIOS) через `ec_sys` | подтверждает наш регистр `0xF0 = 0xAA` другим способом; для Windows полезна только идея расчёта угла |
+| [bazmonk/minibook-dual-accelerometer](https://github.com/bazmonk/minibook-dual-accelerometer) | Linux: драйвер и служба угла; прошивка сама отключает клавиатуру и тачпад | в Windows угол считает драйвер `mxc6655angle.dll`; для Linux-версии набора |
+| [petitstrawberry/minibook-support](https://github.com/petitstrawberry/minibook-support) | Linux: демоны планшетного режима, клавиатуры и тачпада | идея для Linux-версии |
+| [knoopx/nix-chuwi-minibook-x](https://github.com/knoopx/nix-chuwi-minibook-x) | NixOS: матрицы установки датчика (N150 и N100), автоповорот | автор считает устаревшим; матрицы пригодятся для Linux |
+| [THEDEVIOUS1/CHUWI-MINIBOOK-HACKINTOSH](https://github.com/THEDEVIOUS1/CHUWI-MINIBOOK-HACKINTOSH) | macOS на старом MiniBook: патч кулера, DVMT, BIOS-мод | другая модель, значения не переносить; образ BIOS не прошивать |
+| [Гист kyryl-bogach](https://gist.github.com/kyryl-bogach/86eac430c4135ae6b200c6467da081a4) | не просмотрен | доступ закрыт, требует проверки |
 | [codingdave/MiniBookX](https://github.com/codingdave/MiniBookX) | правила udev для датчика, поворот GRUB и консоли | только Linux; для Windows ничего нет |
 | [ArchWiki: MiniBook X (2023)](https://wiki.archlinux.org/title/Chuwi_MiniBook_X_(2023)) | известные проблемы Linux | страница не открылась (защита сайта), не просмотрено |
 | [Qubes HCL: MiniBook X N150](https://forum.qubes-os.org/t/hcl-chuwi-minibook-x-n150/40879) | отчёт о совместимости | подтверждает BIOS DNN20A V2.51 и рабочий S3 на Linux; про Windows ничего |

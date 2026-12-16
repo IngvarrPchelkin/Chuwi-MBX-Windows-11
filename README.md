@@ -140,6 +140,16 @@ bios/                выгрузка настроек BIOS
 
 Основа взята из исследования [fstanis/chuwi-minibook](https://github.com/fstanis/chuwi-minibook) для Linux. Оттуда регистр EC для разблокировки BIOS (0xF0 = 0xAA), две ключевые настройки (CFG Lock, Tcc Activation Offset) и вывод о том, что S0ix на этом ноутбуке разряжает батарею. Там же драйверы, патченный thermald, поворот экрана и патч частоты обновления дисплея — всё для Linux.
 
+Другие проекты. Почти всё для Linux; пригодится при переносе набора на Linux и для идей:
+
+- [sonnyp/linux-minibook-x](https://github.com/sonnyp/linux-minibook-x): таблица поддержки железа в Linux. Параметр ядра `video=DSI-1:panel_orientation=right_side_up` для правильного поворота панели, сбой вывода на ядрах 6.6.15–6.9.0, акселерометр MXC6655, физический переключатель планшетного режима (в Windows `PNP0C60` / `INT33D3`), штатные 50 Гц и удачные 60 и 90 Гц на Windows.
+- [greymouser/minibook-x-tools](https://github.com/greymouser/minibook-x-tools): планшетный режим для Linux: модуль ядра `cmx`, демоны `cmxd` (угол раскрытия по двум акселерометрам) и `cmxsd` (действия в рабочей среде). В `tools/` скрипт `n150-ec-byte-bios`: запись `0xAA` в регистр EC `0xF0` через `ec_sys` (то же, что шаг 1 здесь, только для Linux).
+- [bazmonk/minibook-dual-accelerometer](https://github.com/bazmonk/minibook-dual-accelerometer): форк с правкой для N150. Пояснение, что в Windows угол считает драйвер акселерометров (`mxc6655angle.dll`), и реализация для Linux: драйвер сообщает прошивке о смене режима, а клавиатуру и тачпад отключает сама прошивка.
+- [petitstrawberry/minibook-support](https://github.com/petitstrawberry/minibook-support): демоны `tabletmoded`, `keyboardd`, `trackpadd` для MiniBook, MiniBook X и FreeBook N100 (ядро 6.9 и новее), пакет в AUR. Другой подход: виртуальные устройства ввода вместо участия прошивки.
+- [knoopx/nix-chuwi-minibook-x](https://github.com/knoopx/nix-chuwi-minibook-x): модули NixOS и Home Manager (планшетный режим, автоповорот). Автор пометил репозиторий устаревшим. Полезны матрицы установки датчика: для N150 `1,0,0;0,1,0;0,0,1`, для N100 `0,-1,0;1,0,0;0,0,1`, и рекомендация использовать `iio-niri` с монитором `DSI-1`.
+- [THEDEVIOUS1/CHUWI-MINIBOOK-HACKINTOSH](https://github.com/THEDEVIOUS1/CHUWI-MINIBOOK-HACKINTOSH): EFI для macOS на CHUWI MiniBook. По описанию это старая модель с трекпойнтом, не MiniBook X. Интересны патч автоматического управления кулером из-за перегрева и заметки о разрешении выше 1080p через DVMT. Номера и значения оттуда для MiniBook X не проверены; готовый образ BIOS из репозитория прошивать нельзя.
+- [Гист kyryl-bogach](https://gist.github.com/kyryl-bogach/86eac430c4135ae6b200c6467da081a4): не просмотрен (доступ из рабочей среды закрыт), описание будет добавлено.
+
 ## Участие
 
 Нашли ошибку, проверили на другой версии BIOS или на N100? Откройте Issue. Что приложить — в [CONTRIBUTING.md](CONTRIBUTING.md). Правки принимаются через Pull Request.
