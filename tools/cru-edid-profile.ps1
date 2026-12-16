@@ -124,17 +124,18 @@ function Test-EmptyBytes([byte[]]$Bytes, [int]$Start, [int]$End) {
     return $true
 }
 
-function Read-Timing([byte[]]$Bytes, [int]$At, [string]$Location) {
+function Read-Timing([byte[]]$Bytes, [int]$At, [string]$Location, [switch]$Any) {
     $clock = [int]$Bytes[$At] + ([int]$Bytes[$At + 1] -shl 8)
     if ($clock -eq 0) { return }
     $w = [int]$Bytes[$At + 2] + (([int]$Bytes[$At + 4] -band 0xF0) -shl 4)
     $hb = [int]$Bytes[$At + 3] + (([int]$Bytes[$At + 4] -band 0x0F) -shl 8)
     $h = [int]$Bytes[$At + 5] + (([int]$Bytes[$At + 7] -band 0xF0) -shl 4)
     $vb = [int]$Bytes[$At + 6] + (([int]$Bytes[$At + 7] -band 0x0F) -shl 8)
-    if ($w -ne 1200 -or $h -ne 1920 -or $hb -eq 0 -or $vb -eq 0 -or
-        ($Bytes[$At + 17] -band 0x80) -ne 0) { return }
+    if ($hb -eq 0 -or $vb -eq 0) { return }
+    if (-not $Any -and ($w -ne 1200 -or $h -ne 1920 -or ($Bytes[$At + 17] -band 0x80) -ne 0)) { return }
     [pscustomobject]@{
         Location = $Location
+        Size = ('{0}x{1}{2}' -f $w, $h, $(if (($Bytes[$At + 17] -band 0x80) -ne 0) { 'i' } else { '' }))
         Offset = $At
         HTotal = $w + $hb
         VTotal = $h + $vb
@@ -170,6 +171,25 @@ if ($displayId) {
     Write-Warning 'В файле есть DisplayID. Его режимы сохраняются, но на повторы частот не проверяются.'
 }
 if ($timings.Count -eq 0) {
+    # покажем всё, что есть в файле, чтобы было видно, какой там режим
+    Write-Host 'Режимов 1200x1920 в файле нет. Подробные тайминги (DTD), которые в нём есть:'
+    $any = @()
+    foreach ($at in $baseOffsets) { $any += @(Read-Timing $edid $at 'Base' -Any) }
+    for ($block = 128; $block -lt $edid.Length; $block += 128) {
+        if ($edid[$block] -ne 0x02 -or $edid[$block + 2] -lt 4) { continue }
+        for ($at = $block + [int]$edid[$block + 2]; ($at + 18) -le ($block + 127); $at += 18) {
+            if ($edid[$at] -eq 0 -and $edid[$at + 1] -eq 0) { break }
+            $any += @(Read-Timing $edid $at "CTA $($block / 128)" -Any)
+        }
+    }
+    if ($any.Count) {
+        $any | Select-Object Location, Size, HTotal, VTotal, ClockMHz, @{ Name = 'Hz'; Expression = { [math]::Round($_.ExactHz, 2) } } | Format-Table -AutoSize
+    } else { Write-Host '  ни одного (в файле нет подробных таймингов)' }
+    # только типы дескрипторов, без серийного номера и прочих данных
+    $kinds = foreach ($at in $baseOffsets) {
+        if ($edid[$at] -ne 0 -or $edid[$at + 1] -ne 0) { 'DTD' } else { 'тег 0x{0:X2}' -f $edid[$at + 3] }
+    }
+    Write-Host ('Дескрипторы базового блока: ' + ($kinds -join ', ') + '; блоков расширения: ' + $edid[126])
     throw 'В базовом блоке и блоках CTA нет прогрессивного DTD 1200x1920. Посмотрите активный тайминг в CRU или пришлите выгрузку.'
 }
 $generate = $PSBoundParameters.ContainsKey('AddHz') -or $Range -or $FromProbe
