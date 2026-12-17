@@ -93,7 +93,6 @@
 9. [Установка, обновление и удаление значка](docs/09-install.md).
 10. [Как работает каждый скрипт](docs/10-how-it-works.md).
 11. [Частота обновления экрана](docs/11-refresh-rate.md): CRU, свои частоты, подбор и переключение.
-12. [Складывание без отключения клавиатуры](docs/12-tablet-mode.md): идея, не проверено.
 
 Справочное:
 - [Железо и прошивки этого ноутбука](docs/hardware.md).
@@ -123,7 +122,6 @@ bios/                выгрузка настроек BIOS
 | [`tools/throttlestop-setup.ps1`](tools/throttlestop-setup.ps1) | автозапуск ThrottleStop и проверка, что напряжение применилось |
 | [`tools/learn-test.ps1`](tools/learn-test.ps1) | проба разряда от сети |
 | [`tools/bios-undervolt.ps1`](tools/bios-undervolt.ps1) | настройки андервольта в BIOS (**опасно**) |
-| [`tools/tablet-keyboard.ps1`](tools/tablet-keyboard.ps1) | сбор сведений о планшетном режиме (`-Report`, `-Watch`) и отключение акселерометров (не проверено) |
 | [`tools/check-status.ps1`](tools/check-status.ps1) | отчёт о состоянии, только чтение |
 | [`tools/nvram_to_csv.py`](tools/nvram_to_csv.py) | выгрузка BIOS в Excel или CSV |
 
