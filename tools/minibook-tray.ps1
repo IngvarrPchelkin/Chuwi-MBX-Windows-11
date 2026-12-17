@@ -673,6 +673,19 @@ public static class MbPower {
     }
 }
 
+// Сон и пробуждение: события приходят из потока системы, поэтому только складываем их в очередь, разбирает PowerShell
+public static class MbPowerWatch {
+    public static System.Collections.Concurrent.ConcurrentQueue<object[]> Events = new System.Collections.Concurrent.ConcurrentQueue<object[]>();
+    static bool started;
+    public static void Start() {
+        if (started) return;
+        started = true;
+        Microsoft.Win32.SystemEvents.PowerModeChanged += delegate(object s, Microsoft.Win32.PowerModeChangedEventArgs e) {
+            Events.Enqueue(new object[] { DateTime.Now, e.Mode.ToString() });
+        };
+    }
+}
+
 public class MbCounters {
     [StructLayout(LayoutKind.Explicit)]
     public struct Value { [FieldOffset(0)] public uint Status; [FieldOffset(8)] public double Number; }
@@ -937,6 +950,7 @@ $dischargeItem = Add-Item $chargeMenu.DropDownItems 'Выше лимита: ра
 }
 [void]$chargeMenu.DropDownItems.Add('-')
 [void](Add-Item $chargeMenu.DropDownItems 'Батарея и тест автономности...' $null { Show-Battery })
+[void](Add-Item $chargeMenu.DropDownItems 'Журнал питания: сон, выключение, расход за ночь...' $null { Show-PowerLog })
 $calibItem = Add-Item $chargeMenu.DropDownItems 'Калибровка батареи...' $null {
     if ($st.Calib) { $st.Calib = 0; $engine.FullOnce = $false; Save-Settings; return }
     $answer = [Windows.Forms.MessageBox]::Show(
@@ -1555,6 +1569,133 @@ function Step-Sensors {
     while ($script:history30.Count -gt 1800) { $script:history30.RemoveAt(0) }
 }
 
+# =====  7б. Журнал питания: сон, гибернация, перерывы в работе значка  =====
+# Пишет в minibook-limit.log строки «Питание: ...» и в minibook-power.jsonl записи для окна «Журнал питания».
+# Точность заряда 1 % (значок подменяет значения EC при удержании лимита). События Windows приводятся как есть, без разбора.
+$powerLog = Join-Path $dataDir 'minibook-power.jsonl'
+$powerLast = Join-Path $dataDir 'minibook-power-last.json'
+[MbPowerWatch]::Start()
+$script:pwSnap = $null
+$script:pwSusp = $null
+$script:pwPending = $null
+$script:pwStartDone = $false
+function Get-PowerNow { [pscustomobject]@{ T = Get-Date; Real = [int]$engine.Real; Mv = [int]$engine.Millivolts; Ac = [bool]$engine.Plugged } }
+function Get-PowerEvents($since, $until) {
+    $found = @()
+    try {
+        $ids = 1, 12, 13, 27, 41, 42, 107, 109, 506, 507, 1074, 6008
+        $ev = Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $since; EndTime = $until; Id = $ids } -ErrorAction Stop
+        foreach ($e in @($ev | Sort-Object TimeCreated | Select-Object -First 25)) {
+            $msg = ($e.Message -split "`r?`n")[0]
+            if ($msg.Length -gt 110) { $msg = $msg.Substring(0, 110) }
+            $fields = (($e.Properties | Select-Object -First 6 | ForEach-Object { "$($_.Value)" }) -join ';')
+            if ($fields.Length -gt 80) { $fields = $fields.Substring(0, 80) }
+            $found += ('{0} {1}/{2}: {3} [{4}]' -f $e.TimeCreated.ToString('HH:mm:ss'), $e.ProviderName.Replace('Microsoft-Windows-', ''), $e.Id, $msg, $fields)
+        }
+    } catch { }
+    $found
+}
+function Add-PowerRecord($kind, $since, $until, $first, $last, $lines) {
+    $span = [Math]::Round(($until - $since).TotalMinutes, 1)
+    $rec = [ordered]@{ Kind = $kind; From = $since.ToString('s'); To = $until.ToString('s'); Min = $span; Pct0 = $first.Real; Pct1 = $last.Real
+        Mv0 = $first.Mv; Mv1 = $last.Mv; Ac0 = $first.Ac; Ac1 = $last.Ac; Events = @($lines) }
+    Add-Content -Path $powerLog -Value ($rec | ConvertTo-Json -Compress -Depth 3) -Encoding UTF8
+    $rate = if ($span -ge 10) { ' ({0:N2} %/ч)' -f (($last.Real - $first.Real) * 60 / $span) } else { '' }
+    $engine.Log(('Питание: {0}, {1} - {2} ({3:N0} мин), заряд {4} -> {5} %{6}, кабель {7} -> {8}' -f $kind, $since.ToString('dd.MM HH:mm'), $until.ToString('HH:mm'), $span, $first.Real, $last.Real, $rate, $first.Ac, $last.Ac))
+    foreach ($l in @($lines | Select-Object -First 8)) { $engine.Log('  событие Windows ' + $l) }
+}
+function Step-Power {
+    if ($engine.Real -lt 0) { return }
+    $now = Get-PowerNow
+    $item = $null
+    while ([MbPowerWatch]::Events.TryDequeue([ref]$item)) {
+        if ($item[1] -eq 'Suspend') { $script:pwSusp = @{ T = $item[0]; Snap = $script:pwSnap } }
+        elseif ($item[1] -eq 'Resume' -and $script:pwSusp) {
+            $script:pwPending = @{ Susp = $script:pwSusp; Resume = $item[0]; Due = (Get-Date).AddSeconds(6) }
+            $script:pwSusp = $null
+        }
+    }
+    if ($script:pwPending -and (Get-Date) -ge $script:pwPending.Due) {
+        $pend = $script:pwPending; $script:pwPending = $null
+        $first = $pend.Susp.Snap; if (-not $first) { $first = $now }
+        Add-PowerRecord 'сон или гибернация' $pend.Susp.T $pend.Resume $first $now (Get-PowerEvents $pend.Susp.T.AddMinutes(-1) $pend.Resume.AddSeconds(20))
+    }
+    if (-not $script:pwStartDone) {
+        $script:pwStartDone = $true
+        try {
+            if (Test-Path $powerLog) {
+                $all = @(Get-Content $powerLog -Encoding UTF8)
+                if ($all.Count -gt 2000) { $all | Select-Object -Last 1000 | Set-Content $powerLog -Encoding UTF8 }
+            }
+            if (Test-Path $powerLast) {
+                $prev = Get-Content $powerLast -Raw | ConvertFrom-Json
+                $t0 = [datetime]$prev.T
+                if (((Get-Date) - $t0).TotalMinutes -ge 2) {
+                    $first = [pscustomobject]@{ T = $t0; Real = [int]$prev.Real; Mv = [int]$prev.Mv; Ac = [bool]$prev.Ac }
+                    Add-PowerRecord 'значок не работал (выключение, перезагрузка или остановка значка)' $t0 (Get-Date) $first $now (Get-PowerEvents $t0.AddMinutes(-1) (Get-Date))
+                }
+            }
+        } catch { $engine.Log("Журнал питания: $($_.Exception.Message)") }
+    }
+    if ($script:pwSnap -and $script:pwSnap.Ac -ne $now.Ac) {
+        $engine.Log(('Кабель {0}: заряд {1} %' -f $(if ($now.Ac) { 'подключён' } else { 'отключён' }), $now.Real))
+    }
+    if ($script:tickNo % 15 -eq 0) {
+        try { [pscustomobject]@{ T = $now.T.ToString('s'); Real = $now.Real; Mv = $now.Mv; Ac = $now.Ac } | ConvertTo-Json -Compress | Set-Content $powerLast -Encoding UTF8 } catch { }
+    }
+    $script:pwSnap = $now
+}
+function Show-PowerLog {
+    if ($script:pwWin -and -not $script:pwWin.IsDisposed) { $script:pwWin.Activate(); return }
+    $rows = @()
+    if (Test-Path $powerLog) {
+        foreach ($ln in @(Get-Content $powerLog -Encoding UTF8 | Select-Object -Last 60)) { try { $rows += ($ln | ConvertFrom-Json) } catch { } }
+    }
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.AppendLine('Записи сна, гибернации и перерывов в работе значка. Заряд с точностью 1 %.')
+    $stat = @{}
+    foreach ($r in $rows) {
+        if (-not $r.Ac0 -and -not $r.Ac1 -and $r.Min -ge 30 -and ([datetime]$r.From) -gt (Get-Date).AddDays(-14)) {
+            $k = [string]$r.Kind
+            if (-not $stat[$k]) { $stat[$k] = @{ D = 0.0; H = 0.0 } }
+            $stat[$k].D += ($r.Pct1 - $r.Pct0); $stat[$k].H += $r.Min / 60.0
+        }
+    }
+    foreach ($k in $stat.Keys) {
+        [void]$sb.AppendLine(('На батарее за 14 дней, {0}: {1:N1} % за {2:N1} ч = {3:N2} %/ч' -f $k, $stat[$k].D, $stat[$k].H, ($stat[$k].D / [Math]::Max($stat[$k].H, 0.01))))
+    }
+    [void]$sb.AppendLine('')
+    $n = 0
+    $shown = @($rows | Select-Object -Last 40)
+    [array]::Reverse($shown)
+    foreach ($r in $shown) {
+        $n++
+        $rate = if ($r.Min -ge 10) { ' {0:N2} %/ч' -f (($r.Pct1 - $r.Pct0) * 60 / $r.Min) } else { '' }
+        [void]$sb.AppendLine(('{0:dd.MM HH:mm} - {1:HH:mm}  {2,6:N0} мин  {3,3} -> {4,3} %{5}  кабель {6} -> {7}  {8}' -f [datetime]$r.From, [datetime]$r.To, $r.Min, $r.Pct0, $r.Pct1, $rate, $r.Ac0, $r.Ac1, $r.Kind))
+        if ($n -le 6) { foreach ($e in @($r.Events | Select-Object -First 5)) { [void]$sb.AppendLine('      ' + $e) } }
+    }
+    if ($rows.Count -eq 0) { [void]$sb.AppendLine('Записей пока нет: они появятся после сна, гибернации или перезапуска.') }
+    $f = New-Object Windows.Forms.Form
+    $f.Text = 'MiniBook: журнал питания'
+    $f.Font = New-Object Drawing.Font 'Segoe UI', 10
+    $f.AutoScaleMode = 'None'
+    $scale = [Windows.Forms.SystemInformation]::SmallIconSize.Width / 16
+    $f.ClientSize = New-Object Drawing.Size ([int](820 * $scale)), ([int](540 * $scale))
+    $f.StartPosition = 'CenterScreen'
+    $tb = New-Object Windows.Forms.TextBox
+    $tb.Multiline = $true; $tb.ReadOnly = $true; $tb.ScrollBars = 'Both'; $tb.WordWrap = $false
+    $tb.Font = New-Object Drawing.Font 'Consolas', 9.5
+    $tb.Dock = 'Fill'
+    $tb.Text = $sb.ToString()
+    $b = New-Object Windows.Forms.Button
+    $b.Text = 'Открыть папку журналов'
+    $b.Dock = 'Bottom'; $b.Height = [int](36 * $scale)
+    $b.add_Click({ Start-Process explorer.exe $dataDir })
+    $f.Controls.Add($tb); $f.Controls.Add($b)
+    $script:pwWin = $f
+    $f.Show()
+}
+
 # =====  8. То, что выполняется само раз в секунду  =====
 # ---- экран, лимиты мощности, калибровка
 function Step-Settings {
@@ -2074,7 +2215,7 @@ $timer.add_Tick({
     $script:tickNo++
     $watch = [Diagnostics.Stopwatch]::StartNew()
     try {
-        Step-RuntimeTest; Step-Settings; Step-Sensors; Update-Icon; Update-Window; Update-Hud
+        Step-Power; Step-RuntimeTest; Step-Settings; Step-Sensors; Update-Icon; Update-Window; Update-Hud
         if ($script:stats -and -not $script:stats.IsDisposed -and $script:tickNo % 3 -eq 0) { $script:canvas.Invalidate() }
     } catch { $engine.Log("Ошибка интерфейса: $($_.Exception.Message) (строка $($_.InvocationInfo.ScriptLineNumber))") }
     if ($watch.ElapsedMilliseconds -gt 400) { $engine.Log("Медленный тик интерфейса: $($watch.ElapsedMilliseconds) мс") }
