@@ -279,7 +279,10 @@ function Invoke-Report {
 
     Sec '5. Пакеты драйверов в хранилище (pnputil), подходящие по имени'
     try {
+        $oldEnc = [Console]::OutputEncoding
+        try { [Console]::OutputEncoding = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage) } catch { }
         $txt = (& pnputil.exe /enum-drivers) -join "`n"
+        [Console]::OutputEncoding = $oldEnc
         $blocks = $txt -split "(?:\r?\n){2,}" | Where-Object { $_ -match 'mxc|mda|accel|sensor|angle|hinge|tablet|slate|chuwi|serialio|gpio|ishtp|hid' }
         foreach ($b in $blocks) { Out-Rep $b.Trim(); Out-Rep '' }
     } catch { Out-Rep "pnputil: $($_.Exception.Message)" }
@@ -326,38 +329,37 @@ function Invoke-Report {
             $ev = Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = (Get-Date).AddDays(-2) } -MaxEvents 5000 -ErrorAction Stop |
                 Where-Object { $_.Message -match 'MDA6655|MXC|INT33D3|PNP0C60|slate|tablet|convertible|планшет|ELAN|I2C HID' } | Select-Object -First 60
             Out-Rep ("Журнал {0}: найдено {1}" -f $log, @($ev).Count)
-            foreach ($e in $ev) { Out-Rep ("  {0} id {1} {2}: {3}" -f $e.TimeCreated.ToString('s'), $e.Id, $e.ProviderName, (($e.Message -split "`r?`n")[0])) }
+            foreach ($e in $ev) {
+                $full = (($e.Message -split "`r?`n") -join ' ')
+                if ($full.Length -gt 400) { $full = $full.Substring(0, 400) }
+                $fl = (($e.Properties | Select-Object -First 8 | ForEach-Object { "$($_.Value)" }) -join ';')
+                Out-Rep ("  {0} id {1} {2}: {3} [{4}]" -f $e.TimeCreated.ToString('s'), $e.Id, $e.ProviderName, $full, $fl)
+            }
         } catch { Out-Rep ("Журнал {0}: {1}" -f $log, $_.Exception.Message) }
     }
 
     Sec '9. Таблицы ACPI: где встречаются имена датчиков и переключателя'
     try {
-        $sig = [uint32]0x41435049
-        $n = [MbTabletNative]::EnumSystemFirmwareTables($sig, $null, 0)
-        $buf = New-Object byte[] $n
-        [void][MbTabletNative]::EnumSystemFirmwareTables($sig, $buf, $n)
-        $tokens = 'MDA6655', 'MXC6655', 'MXC4005', 'INT33D3', 'PNP0C60', 'INT33D5', 'ELAN', 'GPIO', 'TBLT', 'SLAT'
+        # Windows хранит копии таблиц ACPI в реестре (HKLM\HARDWARE\ACPI), включая DSDT и все SSDT; вызов API отдаёт только по одной таблице
+        $tokens = 'MDA6655', 'MXC6655', 'MXC4005', 'INT33D3', 'INT33D5', 'INTC1070', 'INTC816', 'PNP0C60', 'MSFT0001', 'XXXX0000', 'GDIX1002'
         $lat = [Text.Encoding]::GetEncoding(28591)
         $idx = 0
-        Out-Rep 'Windows может отдавать не все таблицы SSDT (по одной каждого типа); для полного разбора на Linux используйте acpidump.'
-        for ($i = 0; $i + 4 -le $n; $i += 4) {
-            $idv = [BitConverter]::ToUInt32($buf, $i)
-            $name = [Text.Encoding]::ASCII.GetString($buf, $i, 4)
-            $len = [MbTabletNative]::GetSystemFirmwareTable($sig, $idv, $null, 0)
-            if ($len -eq 0) { continue }
-            $data = New-Object byte[] $len
-            [void][MbTabletNative]::GetSystemFirmwareTable($sig, $idv, $data, $len)
-            $s = $lat.GetString($data)
-            $hit = @($tokens | Where-Object { $s.IndexOf($_) -ge 0 })
-            Out-Rep ("  {0}  {1} байт  {2}" -f $name, $len, $(if ($hit.Count) { 'найдено: ' + ($hit -join ', ') } else { '-' }))
+        $acpiDir = Join-Path $script:outDir 'acpi'
+        foreach ($k in Get-ChildItem 'HKLM:\HARDWARE\ACPI' -Recurse -ErrorAction SilentlyContinue) {
+            $data = $null
+            try { $data = (Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction Stop).'00000000' } catch { }
+            if ($data -isnot [byte[]] -or $data.Length -lt 36) { continue }
+            $sigName = [Text.Encoding]::ASCII.GetString($data, 0, 4)
+            $hit = @($tokens | Where-Object { $lat.GetString($data).IndexOf($_) -ge 0 })
+            Out-Rep ("  {0}  {1} байт  {2}  ({3})" -f $sigName, $data.Length, $(if ($hit.Count) { 'найдено: ' + ($hit -join ', ') } else { '-' }), $k.Name.Replace('HKEY_LOCAL_MACHINE\HARDWARE\ACPI\', ''))
             if ($AcpiTables) {
                 $idx++
-                $acpiDir = Join-Path $script:outDir 'acpi'
                 if (-not (Test-Path $acpiDir)) { New-Item -ItemType Directory -Path $acpiDir | Out-Null }
-                [IO.File]::WriteAllBytes((Join-Path $acpiDir ('{0:D2}-{1}.aml' -f $idx, $name.Trim([char]0, ' '))), $data)
+                [IO.File]::WriteAllBytes((Join-Path $acpiDir ('{0:D2}-{1}.aml' -f $idx, ($sigName -replace '[^A-Za-z0-9]', '_'))), $data)
             }
         }
-        if ($AcpiTables) { Out-Rep 'Таблицы сохранены в папку acpi (для разбора на Linux: iasl -d).' }
+        if ($idx -eq 0 -and $AcpiTables) { Out-Rep 'В реестре таблицы не найдены; используйте acpidump или RW-Everything.' }
+        elseif ($AcpiTables) { Out-Rep 'Таблицы сохранены в папку acpi (для разбора на Linux: iasl -d).' }
         else { Out-Rep 'Чтобы сохранить сами таблицы, добавьте -AcpiTables.' }
     } catch { Out-Rep "ACPI: $($_.Exception.Message)" }
 
