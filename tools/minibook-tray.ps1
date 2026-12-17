@@ -77,7 +77,7 @@ function Register-Autostart([bool]$withWatchdog = $true) {
     $user = "$env:USERDOMAIN\$env:USERNAME"
     $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
     $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
-        -ExecutionTimeLimit ([TimeSpan]::Zero)
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 3
     # conhost --headless: окно консоли не создаётся совсем (с одним -WindowStyle Hidden оно на миг мигает синим); требует проверки
     $argBase = '--headless powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Task' -f $PSCommandPath
     $a = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "$argBase -FromLogon"
@@ -136,6 +136,24 @@ public class MbEngine {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("winmm.dll")] static extern int timeBeginPeriod(int ms);
     [DllImport("winmm.dll")] static extern int timeEndPeriod(int ms);
+    [StructLayout(LayoutKind.Sequential)]
+    struct PowerThrottle { public uint Version, ControlMask, StateMask; }
+    [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr h, int cls, ref PowerThrottle info, int size);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    // Процесс управляет зарядом: при полной загрузке процессора он не должен голодать (иначе EC снимает удержание и заряд идёт до 100 %).
+    // Высокий приоритет процесса и выключение режима экономии (EcoQoS). Задача планировщика по умолчанию стартует с пониженным приоритетом.
+    public static string Boost() {
+        string r;
+        try { System.Diagnostics.Process.GetCurrentProcess().PriorityClass = System.Diagnostics.ProcessPriorityClass.High; r = "приоритет High"; }
+        catch (Exception e) { r = "приоритет не изменён: " + e.Message; }
+        try {
+            PowerThrottle p = new PowerThrottle(); p.Version = 1; p.ControlMask = 1; p.StateMask = 0;   // 1 = EXECUTION_SPEED, 0 = не ограничивать
+            r += SetProcessInformation(GetCurrentProcess(), 4, ref p, 12) ? ", режим экономии процесса выключен" : ", режим экономии выключить не удалось";
+        } catch (Exception e) { r += ", режим экономии: " + e.Message; }
+        return r;
+    }
+    long holdTick;
+    public int Stalls; public long MaxStallMs;
     [StructLayout(LayoutKind.Sequential)]
     struct PowerStatus { public byte AcLine, Flag, Percent, Reserved; public int Life, Full; }
     [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out PowerStatus s);
@@ -407,6 +425,16 @@ public class MbEngine {
         timeBeginPeriod(2);
         try {
             while (!stop && t.ElapsedMilliseconds < ms && OnAc()) {
+                // провал по времени: если поток не получал процессор дольше 1,5 с, EC мог снять удержание и заряд мог идти
+                long nowT = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (holdTick != 0) {
+                    long gapMs = (nowT - holdTick) * 1000 / System.Diagnostics.Stopwatch.Frequency;
+                    if (gapMs > 1500) {
+                        Stalls++; if (gapMs > MaxStallMs) MaxStallMs = gapMs;
+                        if (Stalls <= 5 || Stalls % 50 == 0) Log("Поток удержания не работал " + gapMs + " мс (процессор перегружен?), провалов " + Stalls + ": " + State());
+                    }
+                }
+                holdTick = nowT;
                 // каждый проход проверяем только две главные ячейки, остальное реже: меньше нагрузка на порт
                 foreach (int a in addr) if (Read(a) != 100) Put(a, 100);
                 if (++i % 16 == 0) real = Read(0x0723);
@@ -448,6 +476,7 @@ public class MbEngine {
     // ---- главный цикл (отдельный поток) ----
     // Решает, держать ли заряд (Holding), нужен ли разряд, и пишет лог.
     void Run() {
+        Thread.CurrentThread.Priority = ThreadPriority.Highest;
         int lastLimit = -1, lastStart = -1, start = 0, charging = 0, failures = 0, lastFan = 0, lastValue = 0;
         bool cycle = false;              // идёт заряд от порога начала до лимита
         DateTime fanReport = DateTime.MaxValue;
@@ -516,7 +545,7 @@ public class MbEngine {
                     Log((Holding ? "СТОП заряда: " : "Заряд разрешён: ") + State());
                     start = real; charging = 0;
                 }
-                if (!Holding) { failures = 0; Error = null; Idle(1000); continue; }
+                if (!Holding) { holdTick = 0; failures = 0; Error = null; Idle(1000); continue; }
                 Sense();
 
                 Hold(new int[] { 0x0493, 0x050F }, 1000);
@@ -530,7 +559,7 @@ public class MbEngine {
                 if (Word(0x0584) != 0) charging++; else charging = 0;
                 if (charging == 5) Log("ВНИМАНИЕ: ток не нулевой при удержании: " + State());
                 if (DateTime.Now >= next) {
-                    Log(State() + (samples > 0 ? " заряд шёл в " + (100 * leaks / samples) + " % замеров (" + samples + ")" : ""));
+                    Log(State() + (samples > 0 ? " заряд шёл в " + (100 * leaks / samples) + " % замеров (" + samples + ")" : "" + (Stalls > 0 ? " провалов потока " + Stalls + ", максимум " + MaxStallMs + " мс" : ""));
                     samples = 0; leaks = 0;
                     next = DateTime.Now.AddMinutes(5);
                 }
@@ -737,6 +766,7 @@ $stopEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threadi
 $cfg = Join-Path $dataDir 'minibook-limit.json'
 $engine = New-Object MbEngine
 $engine.LogFile = Join-Path $dataDir 'minibook-limit.log'
+$engine.Log('Приоритет: ' + [MbEngine]::Boost())
 # чтобы журнал не рос бесконечно: больше 2 МБ переносим в .old
 if ((Test-Path $engine.LogFile) -and (Get-Item $engine.LogFile).Length -gt 2097152) {
     Move-Item $engine.LogFile "$($engine.LogFile).old" -Force -ErrorAction SilentlyContinue
