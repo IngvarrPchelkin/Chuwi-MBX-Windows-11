@@ -181,6 +181,21 @@ public class MbEngine {
     public volatile int FanMode, FanValue = 50;
     public volatile int FanRpm, FanPercent, TempCpu, TempBoard;
     public volatile bool FanHot;
+    public volatile int[] Curve;          // кривая по температуре: пары (температура, процент) подряд
+    public volatile int CurveOut;         // процент, который сейчас ставит кривая
+    int curvePwm = -1, curveTemp;
+    System.Diagnostics.Stopwatch curveClock = System.Diagnostics.Stopwatch.StartNew();
+    static int CurvePercent(int[] c, int t) {
+        int n = c.Length / 2;
+        if (t <= c[0]) return c[1];
+        for (int i = 1; i < n; i++) {
+            if (t <= c[2 * i]) {
+                int t0 = c[2 * i - 2], p0 = c[2 * i - 1], t1 = c[2 * i], p1 = c[2 * i + 1];
+                return t1 == t0 ? p1 : p0 + (p1 - p0) * (t - t0) / (t1 - t0);
+            }
+        }
+        return c[2 * n - 1];
+    }
     int fanEc = -1, fanWritten = -1, rpmDuty = -1, rpmWanted;
     System.Diagnostics.Stopwatch rpmClock = System.Diagnostics.Stopwatch.StartNew();
 
@@ -248,6 +263,17 @@ public class MbEngine {
             }
             target = Math.Max(0x4C, Math.Min(0xB8, rpmDuty));
         } else rpmDuty = -1;
+        if (mode == 5) {
+            // по кривой: рост сразу, снижение не чаще раза в секунду и только когда температура ниже на 2 градуса (без раскачки)
+            int[] c = Curve;
+            if (c == null || c.Length < 4) { FanRestore(); return; }
+            int want = Math.Max(0x4C, Math.Min(0xB8, (CurvePercent(c, t) * 255 + 50) / 100));
+            if (curvePwm < 0) { curvePwm = cur; curveTemp = t; }
+            if (want >= curvePwm) { if (want > curvePwm) curveTemp = t; curvePwm = want; }
+            else if (t <= curveTemp - 2 && curveClock.ElapsedMilliseconds >= 1000) { curvePwm = Math.Max(want, curvePwm - 2); curveClock.Restart(); }
+            target = curvePwm;
+            CurveOut = (curvePwm * 100 + 127) / 255;
+        } else curvePwm = -1;
         if (mode == 1) target = Math.Max(target, fanEc);
         else if (mode == 2) target = Math.Min(target, fanEc);
         if (FanHot) target = 0xB8;               // перегрев: всегда максимум
@@ -538,7 +564,7 @@ public class MbEngine {
                 if (FanMode != lastFan || FanValue != lastValue) { lastFan = FanMode; lastValue = FanValue; fanReport = DateTime.Now.AddSeconds(8); }
                 if (DateTime.Now >= fanReport) {
                     fanReport = lastFan == 0 ? DateTime.MaxValue : DateTime.Now.AddMinutes(5);
-                    Log("Кулер: режим=" + lastFan + " задано=" + lastValue + " в регистре=" + FanPercent + "% обороты=" + FanRpm + " темп=" + TempCpu + (FanHot ? " ПЕРЕГРЕВ, максимум" : ""));
+                    Log("Кулер: режим=" + lastFan + " задано=" + lastValue + (lastFan == 5 ? " по кривой=" + CurveOut + "%" : "") + " в регистре=" + FanPercent + "% обороты=" + FanRpm + " темп=" + TempCpu + (FanHot ? " ПЕРЕГРЕВ, максимум" : ""));
                 }
                 if (was != Holding) {
                     if (!Holding) Release();
@@ -817,7 +843,7 @@ Remove-Item $failMark -ErrorAction SilentlyContinue
 $st = @{ Limit = 80; Start = 0; Icon = 'ring'; HzAc = 0; HzDc = 0; BrightDc = 0; Pl1 = 0; Pl2 = 0
     Hud = $false; HudX = 40; HudY = 40; Calib = 0; HzSplit = $false; HzOne = 0; StayAwake = $false
     FanMode = 0; FanValue = 50; HudFields = 'temp,power,freq,fan,battery'; ChartFields = 'temp,power,rpm,battery'
-    Profiles = @(); LidBefore = -1; Discharge = $true; DischargeUp = 2; DischargeDown = 3; FanCurve = $null; Uv = 0; UvStart = $false }
+    Profiles = @(); LidBefore = -1; Discharge = $true; DischargeUp = 2; DischargeDown = 3; FanCurve = $null; Uv = 0; UvStart = $false; FanProfiles = $null; FanCurveName = '' }
 if (Test-Path $cfg) {
     try {
         $json = Get-Content $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -831,6 +857,13 @@ if ($st.FanCurve -is [pscustomobject]) {
     foreach ($fp in $st.FanCurve.PSObject.Properties) { try { $script:fanCurve[[int]$fp.Name] = [int]$fp.Value } catch { } }
 }
 $script:fanCurveDirty = $false
+# стартовые кривые кулера (значения ориентировочные, не измерялись: подправьте под себя в редакторе)
+if (-not @($st.FanProfiles | Where-Object { $_ }).Count) {
+    $st.FanProfiles = @(
+        @{ Name = 'Тихий'; Points = @(@{ T = 40; P = 30 }, @{ T = 55; P = 30 }, @{ T = 65; P = 40 }, @{ T = 75; P = 55 }, @{ T = 85; P = 72 }) },
+        @{ Name = 'Баланс'; Points = @(@{ T = 40; P = 30 }, @{ T = 50; P = 35 }, @{ T = 60; P = 45 }, @{ T = 70; P = 60 }, @{ T = 80; P = 72 }) },
+        @{ Name = 'Холодный'; Points = @(@{ T = 35; P = 40 }, @{ T = 50; P = 50 }, @{ T = 60; P = 60 }, @{ T = 70; P = 72 }) })
+}
 if ([int]$st.Limit -eq 0 -or ([int]$st.Limit -ge 30 -and [int]$st.Limit -le 99)) { $engine.Limit = [int]$st.Limit }
 $engine.Start_ = [int]$st.Start
 $engine.FanValue = [int]$st.FanValue
@@ -1069,6 +1102,11 @@ $cpuMenu.add_DropDownOpening({
 $fanMenu = Add-Item $menu.Items 'Охлаждение' $null $null
 $fans = @()
 function Set-Fan([int]$mode, [int]$value) {
+    if ($mode -eq 5) {
+        $cv = Find-FanCurve ([string]$st.FanCurveName)
+        if ($cv) { Set-FanCurve $cv; return }
+        $mode = 0; $value = 0
+    }
     $engine.FanValue = $value; $engine.FanMode = $mode
     $st.FanMode = $mode; $st.FanValue = $value; Save-Settings
 }
@@ -1085,6 +1123,238 @@ foreach ($p in @(
     }
 }
 $fanCustom = Add-Item $fanMenu.DropDownItems 'Свои обороты...' $null { Show-FanDialog }
+# ---- кривая кулера по температуре процессора (как в Argus Monitor): точки «температура -> процент», между ними прямая
+function Get-FanProfiles { @($st.FanProfiles | Where-Object { $_ }) }
+function Find-FanCurve([string]$name) { Get-FanProfiles | Where-Object { $_.Name -eq $name } | Select-Object -First 1 }
+function ConvertTo-CurveArray($points) {
+    $o = New-Object System.Collections.Generic.List[int]
+    foreach ($pt in @($points | Sort-Object { [int]$_.T })) { $o.Add([int]$pt.T); $o.Add([int]$pt.P) }
+    $o.ToArray()
+}
+function Set-FanCurve($c) {
+    $engine.Curve = [int[]](ConvertTo-CurveArray $c.Points)
+    $engine.FanMode = 5; $st.FanMode = 5; $st.FanCurveName = [string]$c.Name
+    Save-Settings
+}
+function Save-FanProfile([string]$name, $points) {
+    $clean = @($points | Sort-Object { [int]$_.T } | ForEach-Object { @{ T = [int]$_.T; P = [int]$_.P } })
+    $list = @(Get-FanProfiles | Where-Object { $_.Name -ne $name })
+    $st.FanProfiles = $list + @(@{ Name = $name; Points = $clean })
+    if ($engine.FanMode -eq 5 -and $st.FanCurveName -eq $name) { Set-FanCurve (Find-FanCurve $name) } else { Save-Settings }
+}
+function Load-CurvePoints([string]$name) {
+    $script:cvPts.Clear()
+    $c = Find-FanCurve $name
+    if ($c) { foreach ($pt in @($c.Points | Sort-Object { [int]$_.T })) { [void]$script:cvPts.Add(@{ T = [int]$pt.T; P = [int]$pt.P }) } }
+    $script:cvSel = -1
+    $script:cvPanel.Invalidate()
+}
+function Fill-CurveCombo([string]$select) {
+    $script:cvCombo.Items.Clear()
+    foreach ($c in Get-FanProfiles) { [void]$script:cvCombo.Items.Add([string]$c.Name) }
+    $i = $script:cvCombo.Items.IndexOf($select)
+    if ($i -lt 0 -and $script:cvCombo.Items.Count) { $i = 0 }
+    $script:cvCombo.SelectedIndex = $i
+}
+function Get-PlotRect {
+    $w = $script:cvPanel.ClientSize.Width; $h = $script:cvPanel.ClientSize.Height
+    @{ L = [int](48 * $script:cvScale); T = [int](12 * $script:cvScale); R = $w - [int](14 * $script:cvScale); B = $h - [int](32 * $script:cvScale) }
+}
+function Get-PointXY($pt) {
+    $r = Get-PlotRect
+    @(($r.L + ($pt.T - $script:cvTmin) * ($r.R - $r.L) / ($script:cvTmax - $script:cvTmin)), ($r.B - ($pt.P - $script:cvPmin) * ($r.B - $r.T) / ($script:cvPmax - $script:cvPmin)))
+}
+function Get-XYPoint([int]$mx, [int]$my) {
+    $r = Get-PlotRect
+    $t = $script:cvTmin + ($mx - $r.L) * ($script:cvTmax - $script:cvTmin) / ($r.R - $r.L)
+    $p = $script:cvPmin + ($r.B - $my) * ($script:cvPmax - $script:cvPmin) / ($r.B - $r.T)
+    @{ T = [int][Math]::Max($script:cvTmin, [Math]::Min($script:cvTmax, [Math]::Round($t))); P = [int][Math]::Max($script:cvPmin, [Math]::Min($script:cvPmax, [Math]::Round($p))) }
+}
+function Update-CurveInfo {
+    $sel = ''
+    if ($script:cvSel -ge 0 -and $script:cvSel -lt $script:cvPts.Count) { $q = $script:cvPts[$script:cvSel]; $sel = "Точка: $($q.T) °C -> $($q.P) %.   " }
+    $act = if ($engine.FanMode -eq 5) { "Включена кривая «$($st.FanCurveName)», ШИМ по кривой $($engine.CurveOut) %" } else { 'Кривая не включена' }
+    $script:cvInfo.Text = "$sel$act.`nСейчас: $($engine.TempCpu) °C, кулер $($engine.FanPercent) %, $($engine.FanRpm) об/мин."
+}
+function Show-CurveEditor {
+    if ($script:cvWin -and -not $script:cvWin.IsDisposed) { $script:cvWin.Activate(); return }
+    $scale = [Windows.Forms.SystemInformation]::SmallIconSize.Width / 16
+    $script:cvScale = $scale
+    $f = New-Object Windows.Forms.Form
+    $f.Text = 'MiniBook: кривая кулера по температуре'
+    $f.Font = New-Object Drawing.Font 'Segoe UI', 10
+    $f.AutoScaleMode = 'None'
+    $f.StartPosition = 'CenterScreen'
+    $f.ClientSize = New-Object Drawing.Size ([int](720 * $scale)), ([int](520 * $scale))
+    $lbl = New-Object Windows.Forms.Label
+    $lbl.Text = 'Кривая:'; $lbl.SetBounds([int](12 * $scale), [int](14 * $scale), [int](70 * $scale), [int](24 * $scale))
+    $combo = New-Object Windows.Forms.ComboBox
+    $combo.DropDownStyle = 'DropDownList'
+    $combo.SetBounds([int](84 * $scale), [int](10 * $scale), [int](260 * $scale), [int](28 * $scale))
+    $panel = New-Object Windows.Forms.Panel
+    $panel.SetBounds([int](12 * $scale), [int](46 * $scale), [int](696 * $scale), [int](360 * $scale))
+    $panel.BorderStyle = 'FixedSingle'
+    [void]([Windows.Forms.Panel].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'NonPublic,Instance').SetValue($panel, $true))
+    $info = New-Object Windows.Forms.Label
+    $info.SetBounds([int](12 * $scale), [int](412 * $scale), [int](696 * $scale), [int](46 * $scale))
+    $hint = New-Object Windows.Forms.Label
+    $hint.ForeColor = [Drawing.Color]::DimGray
+    $hint.Text = 'Точку можно тянуть мышью. Щелчок по пустому месту добавляет точку, правая кнопка по точке удаляет. До 10 точек, 30-72 %. Выше 75 °C кулер всегда на максимуме, кривая этого не меняет.'
+    $hint.SetBounds([int](12 * $scale), [int](458 * $scale), [int](696 * $scale), [int](44 * $scale))
+    $btns = @{}
+    $x = 360
+    foreach ($b in @(@('on', 'Включить', 90), @('save', 'Сохранить', 90), @('as', 'Сохранить как...', 130), @('del', 'Удалить', 80))) {
+        $bt = New-Object Windows.Forms.Button
+        $bt.Text = $b[1]
+        $bt.SetBounds([int]($x * $scale), [int](9 * $scale), [int]($b[2] * $scale), [int](30 * $scale))
+        $x += $b[2] + 6
+        $btns[$b[0]] = $bt
+        $f.Controls.Add($bt)
+    }
+    foreach ($c in @($lbl, $combo, $panel, $info, $hint)) { $f.Controls.Add($c) }
+
+    $script:cvPts = New-Object System.Collections.ArrayList
+    $script:cvSel = -1; $script:cvDrag = $false
+    $script:cvPanel = $panel; $script:cvInfo = $info; $script:cvCombo = $combo
+    $script:cvTmin = 30; $script:cvTmax = 90; $script:cvPmin = 30; $script:cvPmax = 72
+    $panel.add_Paint({
+        param($sender, $e)
+        $g = $e.Graphics
+        $g.SmoothingMode = 'AntiAlias'
+        $g.Clear([Drawing.Color]::White)
+        $r = Get-PlotRect
+        $grid = New-Object Drawing.Pen ([Drawing.Color]::Gainsboro), 1
+        $txt = New-Object Drawing.SolidBrush ([Drawing.Color]::DimGray)
+        $fnt = New-Object Drawing.Font 'Segoe UI', 8.5
+        for ($t = $script:cvTmin; $t -le $script:cvTmax; $t += 10) {
+            $xy = Get-PointXY @{ T = $t; P = $script:cvPmin }
+            $g.DrawLine($grid, [single]$xy[0], [single]$r.T, [single]$xy[0], [single]$r.B)
+            $g.DrawString("$t", $fnt, $txt, [single]($xy[0] - 8), [single]($r.B + 4))
+        }
+        foreach ($p in 30, 40, 50, 60, 72) {
+            $xy = Get-PointXY @{ T = $script:cvTmin; P = $p }
+            $g.DrawLine($grid, [single]$r.L, [single]$xy[1], [single]$r.R, [single]$xy[1])
+            $g.DrawString("$p %", $fnt, $txt, [single]($r.L - 38), [single]($xy[1] - 8))
+        }
+        $g.DrawString('°C', $fnt, $txt, [single]($r.R - 18), [single]($r.B + 16))
+        # зона максимума
+        $hot = Get-PointXY @{ T = 75; P = $script:cvPmax }
+        $g.FillRectangle((New-Object Drawing.SolidBrush ([Drawing.Color]::FromArgb(40, 220, 60, 60))), [single]$hot[0], [single]$r.T, [single]($r.R - $hot[0]), [single]($r.B - $r.T))
+        # текущая температура
+        $tn = [Math]::Max($script:cvTmin, [Math]::Min($script:cvTmax, [int]$engine.TempCpu))
+        $cur = Get-PointXY @{ T = $tn; P = $script:cvPmin }
+        $g.DrawLine((New-Object Drawing.Pen ([Drawing.Color]::SeaGreen), 2), [single]$cur[0], [single]$r.T, [single]$cur[0], [single]$r.B)
+        # линия кривой: слева и справа от крайних точек горизонтально
+        if ($script:cvPts.Count -ge 1) {
+            $pts = New-Object System.Collections.Generic.List[Drawing.PointF]
+            $first = Get-PointXY @{ T = $script:cvTmin; P = $script:cvPts[0].P }
+            $pts.Add((New-Object Drawing.PointF ([single]$first[0]), ([single]$first[1])))
+            foreach ($q in $script:cvPts) { $xy = Get-PointXY $q; $pts.Add((New-Object Drawing.PointF ([single]$xy[0]), ([single]$xy[1]))) }
+            $lastQ = $script:cvPts[$script:cvPts.Count - 1]
+            $end = Get-PointXY @{ T = $script:cvTmax; P = $lastQ.P }
+            $pts.Add((New-Object Drawing.PointF ([single]$end[0]), ([single]$end[1])))
+            if ($pts.Count -ge 2) { $g.DrawLines((New-Object Drawing.Pen ([Drawing.Color]::SteelBlue), 2.5), $pts.ToArray()) }
+            for ($i = 0; $i -lt $script:cvPts.Count; $i++) {
+                $xy = Get-PointXY $script:cvPts[$i]
+                $brush = if ($i -eq $script:cvSel) { [Drawing.Brushes]::OrangeRed } else { [Drawing.Brushes]::SteelBlue }
+                $g.FillEllipse($brush, [single]($xy[0] - 6), [single]($xy[1] - 6), 12, 12)
+                $g.DrawEllipse([Drawing.Pens]::White, [single]($xy[0] - 6), [single]($xy[1] - 6), 12, 12)
+            }
+        }
+    })
+    $panel.add_MouseDown({
+        param($sender, $e)
+        $hit = -1
+        for ($i = 0; $i -lt $script:cvPts.Count; $i++) {
+            $xy = Get-PointXY $script:cvPts[$i]
+            if ([Math]::Abs($xy[0] - $e.X) -le 10 -and [Math]::Abs($xy[1] - $e.Y) -le 10) { $hit = $i; break }
+        }
+        if ($e.Button -eq 'Right') {
+            if ($hit -ge 0 -and $script:cvPts.Count -gt 2) { $script:cvPts.RemoveAt($hit); $script:cvSel = -1 }
+        } elseif ($hit -ge 0) { $script:cvSel = $hit; $script:cvDrag = $true }
+        elseif ($script:cvPts.Count -lt 10) {
+            $n = Get-XYPoint $e.X $e.Y
+            $dup = $false
+            foreach ($q in $script:cvPts) { if ($q.T -eq $n.T) { $dup = $true } }
+            if (-not $dup) {
+                [void]$script:cvPts.Add($n)
+                $sorted = @($script:cvPts | Sort-Object { [int]$_.T })
+                $script:cvPts.Clear(); foreach ($q in $sorted) { [void]$script:cvPts.Add($q) }
+                for ($i = 0; $i -lt $script:cvPts.Count; $i++) { if ($script:cvPts[$i].T -eq $n.T) { $script:cvSel = $i } }
+                $script:cvDrag = $true
+            }
+        }
+        Update-CurveInfo; $script:cvPanel.Invalidate()
+    })
+    $panel.add_MouseMove({
+        param($sender, $e)
+        if (-not $script:cvDrag -or $script:cvSel -lt 0) { return }
+        $n = Get-XYPoint $e.X $e.Y
+        $i = $script:cvSel
+        $lo = if ($i -gt 0) { $script:cvPts[$i - 1].T + 1 } else { $script:cvTmin }
+        $hi = if ($i -lt $script:cvPts.Count - 1) { $script:cvPts[$i + 1].T - 1 } else { $script:cvTmax }
+        $script:cvPts[$i] = @{ T = [int][Math]::Max($lo, [Math]::Min($hi, $n.T)); P = $n.P }
+        Update-CurveInfo; $script:cvPanel.Invalidate()
+    })
+    $panel.add_MouseUp({ $script:cvDrag = $false })
+    $combo.add_SelectedIndexChanged({ if ($script:cvCombo.SelectedItem) { Load-CurvePoints ([string]$script:cvCombo.SelectedItem); Update-CurveInfo } })
+    $btns['save'].add_Click({
+        $name = [string]$script:cvCombo.SelectedItem
+        if ($name) { Save-FanProfile $name $script:cvPts; $icon.ShowBalloonTip(3000, 'MiniBook', "Кривая «$name» сохранена.", 'Info') }
+    })
+    $btns['on'].add_Click({
+        $name = [string]$script:cvCombo.SelectedItem
+        if (-not $name) { return }
+        Save-FanProfile $name $script:cvPts
+        Set-FanCurve (Find-FanCurve $name)
+        Update-CurveInfo
+    })
+    $btns['as'].add_Click({
+        $name = ([Microsoft.VisualBasic.Interaction]::InputBox('Название кривой:', 'MiniBook', [string]$script:cvCombo.SelectedItem)).Trim()
+        if (-not $name) { return }
+        if ((Find-FanCurve $name) -and [Windows.Forms.MessageBox]::Show("Кривая «$name» уже есть. Заменить?", 'MiniBook', 'YesNo', 'Question') -ne 'Yes') { return }
+        Save-FanProfile $name $script:cvPts
+        Fill-CurveCombo $name
+    })
+    $btns['del'].add_Click({
+        $name = [string]$script:cvCombo.SelectedItem
+        if (-not $name) { return }
+        if ([Windows.Forms.MessageBox]::Show("Удалить кривую «$name»?", 'MiniBook', 'YesNo', 'Question') -ne 'Yes') { return }
+        $st.FanProfiles = @(Get-FanProfiles | Where-Object { $_.Name -ne $name })
+        if ($engine.FanMode -eq 5 -and $st.FanCurveName -eq $name) { Set-Fan 0 0 } else { Save-Settings }
+        Fill-CurveCombo ''
+    })
+    $script:cvTimer = New-Object Windows.Forms.Timer
+    $script:cvTimer.Interval = 1000
+    $script:cvTimer.add_Tick({ Update-CurveInfo; $script:cvPanel.Invalidate() })
+    $f.add_FormClosing({ $script:cvTimer.Stop(); $script:cvTimer.Dispose() })
+    $script:cvWin = $f
+    Fill-CurveCombo $(if ($engine.FanMode -eq 5) { [string]$st.FanCurveName } else { '' })
+    Update-CurveInfo
+    $script:cvTimer.Start()
+    $f.Show()
+}
+
+$curveMenu = Add-Item $fanMenu.DropDownItems 'По температуре (кривая)' $null $null
+[void](Add-Item $curveMenu.DropDownItems 'Редактор кривых...' $null { Show-CurveEditor })
+$curveMenu.add_DropDownOpening({
+    $curveMenu.DropDownItems.Clear()
+    foreach ($c in Get-FanProfiles) {
+        $it = Add-Item $curveMenu.DropDownItems ([string]$c.Name) ([string]$c.Name) {
+            param($sender, $e)
+            $cv = Find-FanCurve ([string]$sender.Tag)
+            if ($cv) { Set-FanCurve $cv }
+        }
+        $it.Checked = ($engine.FanMode -eq 5 -and $st.FanCurveName -eq $c.Name)
+    }
+    [void]$curveMenu.DropDownItems.Add('-')
+    [void](Add-Item $curveMenu.DropDownItems 'Редактор кривых...' $null { Show-CurveEditor })
+})
+# при запуске: если был включён режим «по кривой», вернуть кривую в процесс
+if ([int]$st.FanMode -eq 5) {
+    $c0 = Find-FanCurve ([string]$st.FanCurveName)
+    if ($c0) { $engine.Curve = [int[]](ConvertTo-CurveArray $c0.Points) } else { $engine.FanMode = 0; $st.FanMode = 0 }
+}
 $fanInfo = Add-Item $fanMenu.DropDownItems '-' $null $null
 $fanInfo.Enabled = $false
 $fanMenu.add_DropDownOpening({
@@ -1093,6 +1363,8 @@ $fanMenu.add_DropDownOpening({
     foreach ($i in $fans) { $i.Checked = [string]$i.Tag -eq $now; if ($i.Checked) { $preset = $true } }
     $fanCustom.Checked = -not $preset -and ($engine.FanMode -eq 3 -or $engine.FanMode -eq 4)
     $fanCustom.Text = 'Свои обороты...'
+    $curveMenu.Checked = ($engine.FanMode -eq 5)
+    $curveMenu.Text = if ($engine.FanMode -eq 5) { "По температуре: $($st.FanCurveName), сейчас $($engine.CurveOut) %" } else { 'По температуре (кривая)' }
     if ($fanCustom.Checked) {
         $approx = if ($engine.FanMode -eq 3) { Get-FanRpmAt $engine.FanValue } else { $null }
         $fanCustom.Text = if ($engine.FanMode -eq 4) { "Свои обороты: $($engine.FanValue) об/мин (по тахометру)..." }
@@ -1191,7 +1463,7 @@ function Get-Snapshot([string]$name) {
     $p = [ordered]@{ Name = $name; Limit = $engine.Limit; Start = $engine.Start_
         Max = Get-Setting 'PROCTHROTTLEMAX'; Min = Get-Setting 'PROCTHROTTLEMIN'; MHz = Get-Setting 'PROCFREQMAX'
         Boost = Get-Setting 'PERFBOOSTMODE'; Epp = Get-Setting 'PERFEPP'; Cores = Get-Setting 'CPMAXCORES'
-        Overlay = [MbEngine]::GetOverlay(); FanMode = $engine.FanMode; FanValue = $engine.FanValue }
+        Overlay = [MbEngine]::GetOverlay(); FanMode = $engine.FanMode; FanValue = $engine.FanValue; FanCurveName = [string]$st.FanCurveName }
     foreach ($k in 'Pl1', 'Pl2', 'HzSplit', 'HzOne', 'HzAc', 'HzDc', 'BrightDc') { $p[$k] = $st[$k] }
     [pscustomobject]$p
 }
@@ -1205,6 +1477,7 @@ function Use-Profile($p) {
     Set-Cpu $values
     if ($p.Overlay) { [void][MbEngine]::SetOverlay($p.Overlay) }
     if ([int]$p.Cores -gt 0) { Set-Cores ([int]$p.Cores) }
+    if ($p.FanCurveName) { $st.FanCurveName = [string]$p.FanCurveName }
     Set-Fan ([int]$p.FanMode) ([int]$p.FanValue)
     foreach ($k in 'Pl1', 'Pl2', 'HzSplit', 'HzOne', 'HzAc', 'HzDc', 'BrightDc') { $st[$k] = $p.$k }
     if ($cpu -and [double]$p.Pl1 -gt 0) {
