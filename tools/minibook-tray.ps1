@@ -559,7 +559,7 @@ public class MbEngine {
                 if (Word(0x0584) != 0) charging++; else charging = 0;
                 if (charging == 5) Log("ВНИМАНИЕ: ток не нулевой при удержании: " + State());
                 if (DateTime.Now >= next) {
-                    Log(State() + (samples > 0 ? " заряд шёл в " + (100 * leaks / samples) + " % замеров (" + samples + ")" : "" + (Stalls > 0 ? " провалов потока " + Stalls + ", максимум " + MaxStallMs + " мс" : ""));
+                    Log(State() + (samples > 0 ? " заряд шёл в " + (100 * leaks / samples) + " % замеров (" + samples + ")": "") + (Stalls > 0 ? " провалов потока " + Stalls + ", максимум " + MaxStallMs + " мс" : ""));
                     samples = 0; leaks = 0;
                     next = DateTime.Now.AddMinutes(5);
                 }
