@@ -49,15 +49,15 @@ public static class MbTabletNative {
 }
 '@
 
-function Get-Hw($dev) {
-    try { (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction Stop).Data -join ' ' } catch { '' }
+function Get-Entities {
+    # один запрос ко всем устройствам: быстро (поштучные Get-PnpDeviceProperty по сотням устройств занимали минуты)
+    if (-not $script:ents) { $script:ents = @(Get-CimInstance Win32_PnPEntity) }
+    $script:ents
 }
 function Find-Devices($rx) {
-    foreach ($d in Get-PnpDevice) {
-        $text = "$($d.InstanceId) $($d.FriendlyName)"
-        $hw = ''
-        if ($text -match $rx) { $hw = Get-Hw $d } elseif ($d.InstanceId -match '^(ACPI|HID|ROOT|SWD)') { $hw = Get-Hw $d; $text += " $hw" }
-        if ("$text $hw" -match $rx) { [pscustomobject]@{ Status = $d.Status; Class = $d.Class; Name = $d.FriendlyName; InstanceId = $d.InstanceId; HardwareIds = $hw } }
+    foreach ($d in Get-Entities) {
+        $hw = (@($d.HardwareID) -join ' ')
+        if ("$($d.PNPDeviceID) $($d.Name) $hw" -match $rx) { [pscustomobject]@{ Status = $d.Status; Class = $d.PNPClass; Name = $d.Name; InstanceId = $d.PNPDeviceID; HardwareIds = $hw } }
     }
 }
 
@@ -133,7 +133,7 @@ function Get-DisplayState {
     # DEVMODEW: dmSize по смещению 68, dmDisplayOrientation 84, dmPelsWidth 172, dmPelsHeight 176, dmDisplayFrequency 184
     $dm = New-Object byte[] 220
     [BitConverter]::GetBytes([uint16]220).CopyTo($dm, 68)
-    if (-not [MbTabletNative]::EnumDisplaySettingsW($null, -1, $dm)) { return 'нет данных' }
+    if (-not [MbTabletNative]::EnumDisplaySettingsW([NullString]::Value, -1, $dm)) { return 'нет данных' }
     $ori = [BitConverter]::ToUInt32($dm, 84)
     '{0}x{1}, {2} Гц, поворот {3} град' -f [BitConverter]::ToUInt32($dm, 172), [BitConverter]::ToUInt32($dm, 176), [BitConverter]::ToUInt32($dm, 184), ($ori * 90)
 }
@@ -244,14 +244,18 @@ function Invoke-Report {
     Out-Rep '  (SM_CONVERTIBLESLATEMODE: 0 = планшет, не 0 = ноутбук)'
 
     Sec '3. Устройства, связанные с датчиками, планшетным режимом, клавиатурой и тачпадом'
+    Write-Host 'Чтение списка устройств...'
     $all = @(Find-Devices $broad)
-    $sensors = @(Get-PnpDevice -Class Sensor -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Status = $_.Status; Class = $_.Class; Name = $_.FriendlyName; InstanceId = $_.InstanceId; HardwareIds = (Get-Hw $_) } })
-    $hid = @(Get-PnpDevice -Class HIDClass -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Status = $_.Status; Class = $_.Class; Name = $_.FriendlyName; InstanceId = $_.InstanceId; HardwareIds = (Get-Hw $_) } })
-    $devs = @($all + $sensors + $hid | Group-Object InstanceId | ForEach-Object { $_.Group[0] })
+    $sensors = @(Find-Devices '.*' | Where-Object { $_.Class -in 'Sensor', 'HIDClass', 'Keyboard', 'Mouse' })
+    $devs = @($all + $sensors | Group-Object InstanceId | ForEach-Object { $_.Group[0] })
+    Write-Host ("Найдено устройств: {0}. Чтение драйверов (может занять до минуты)..." -f $devs.Count)
     $drivers = @{}
     foreach ($dr in Get-CimInstance Win32_PnPSignedDriver) { if ($dr.DeviceID) { $drivers[$dr.DeviceID] = $dr } }
+    $nDev = 0
     $json = @()
     foreach ($d in $devs) {
+        $nDev++
+        if ($nDev % 10 -eq 0) { Write-Host ("Свойства устройств: {0} из {1}" -f $nDev, $devs.Count) }
         Out-Rep ''
         Out-Rep ("[{0}] {1}" -f $d.Class, $d.Name)
         Out-Rep ("  Состояние: {0}" -f $d.Status)
@@ -368,10 +372,12 @@ function Invoke-Watch {
     Out-Rep "Наблюдение $Minutes мин. Сложите ноутбук в планшет, потом раскройте. Нажимайте клавиши и водите по тачпаду (клавиши не записываются, считается только число)." $log
     Write-Host "Наблюдение $Minutes мин. Сложите ноутбук в планшет, потом раскройте. Нажимайте клавиши и водите по тачпаду (клавиши не записываются, только число)."
     $h = Get-SensorHandles
-    $watched = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
-        $_.Class -in 'Keyboard', 'Mouse', 'HIDClass', 'Sensor' -or "$($_.InstanceId) $($_.FriendlyName)" -match 'MDA6655|MXC|INT33D3|PNP0C60' })
+    $watched = @(Find-Devices '.*' | Where-Object { $_.Class -in 'Keyboard', 'Mouse', 'Sensor' -or ($_.Class -eq 'HIDClass' -and $_.Name -match 'I2C|keyboard|клавиатур|touch|сенсор|мыш|mouse|pad|ELAN') -or "$($_.InstanceId) $($_.Name)" -match 'MDA6655|MXC|INT33D3|PNP0C60' })
+    $prevDev = @{}
+    $cycle = 0
+    $stat = 'все OK'
     Out-Rep ("Отслеживаются устройства: {0}" -f $watched.Count) $log
-    foreach ($w in $watched) { Out-Rep ("  {0} | {1}" -f $w.FriendlyName, $w.InstanceId) $log }
+    foreach ($w in $watched) { Out-Rep ("  {0} | {1}" -f $w.Name, $w.InstanceId) $log }
     $prevDown = New-Object bool[] 256
     $prevPt = New-Object MbTabletNative+POINT
     [void][MbTabletNative]::GetCursorPos([ref]$prevPt)
@@ -402,16 +408,23 @@ function Invoke-Watch {
         $slate = Get-SlateState
         $sens = Read-Sensors $h
         $disp = Get-DisplayState
-        $stat = @()
-        foreach ($w in $watched) {
-            try { $cur = Get-PnpDevice -InstanceId $w.InstanceId -ErrorAction Stop; $stat += ('{0}:{1}/{2}' -f $w.InstanceId.Split('\')[-1], $cur.Status, $cur.Problem) } catch { $stat += ($w.InstanceId + ':нет') }
+        $cycle++
+        if ($cycle % 3 -eq 1) {
+            $bad = @()
+            foreach ($w in $watched) {
+                try { $cur = Get-PnpDevice -InstanceId $w.InstanceId -ErrorAction Stop; $now = ('{0}/{1}' -f $cur.Status, $cur.Problem) } catch { $now = 'нет' }
+                if ($prevDev.ContainsKey($w.InstanceId) -and $prevDev[$w.InstanceId] -ne $now) { Out-Rep ('   ИЗМЕНЕНИЕ устройства {0} ({1}): {2} -> {3}' -f $w.Name, $w.Class, $prevDev[$w.InstanceId], $now) $log }
+                $prevDev[$w.InstanceId] = $now
+                if ($now -ne 'OK/CM_PROB_NONE') { $bad += ('{0}:{1}' -f $w.Name, $now) }
+            }
+            $stat = $(if ($bad.Count) { $bad -join ' ' } else { 'все OK' })
         }
-        $key = ('{0}|{1}|{2}|{3}|{4}|{5}' -f ($slate.Values -join ','), $sens.Orient, ($stat -join ';'), $sens.Hinge, $sens.Formula, $disp)
+        $key = ('{0}|{1}|{2}|{3}|{4}|{5}' -f ($slate.Values -join ','), $sens.Orient, $stat, $sens.Hinge, $sens.Formula, $disp)
         $active = ($keys + $btn + $moved) -gt 0
         $beat = ((Get-Date) - $lastBeat).TotalSeconds -ge 10
         if ($key -ne $prevKey -or $active -or $beat) {
             $mark = if ($key -ne $prevKey -and $prevKey -ne '') { 'ИЗМЕНЕНИЕ' } else { '         ' }
-            $line = '{0} {1} slate={2} reg={3} {4} | дисплей {9} | клавиш {5}, кнопок {6}, движений {7} | {8}' -f (Get-Date).ToString('HH:mm:ss'), $mark, $slate['SM_CONVERTIBLESLATEMODE'], $slate['PriorityControl.ConvertibleSlateMode'], (($sens.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join '; '), $keys, $btn, $moved, ($stat -join ' '), $disp
+            $line = '{0} {1} slate={2} reg={3} {4} | дисплей {9} | клавиш {5}, кнопок {6}, движений {7} | {8}' -f (Get-Date).ToString('HH:mm:ss'), $mark, $slate['SM_CONVERTIBLESLATEMODE'], $slate['PriorityControl.ConvertibleSlateMode'], (($sens.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join '; '), $keys, $btn, $moved, $stat, $disp
             Out-Rep $line $log
             Write-Host (Mask $line)
             if ($key -ne $prevKey) { $full = ($slate.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join '; '; Out-Rep ('   полное состояние: ' + $full) $log }
