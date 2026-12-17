@@ -28,6 +28,8 @@
 param([switch]$Disable, [switch]$Restore, [switch]$Report, [switch]$AcpiTables, [switch]$Watch,
       [int]$Minutes = 3, [string]$Pattern = 'MDA6655|MXC6655|MXC4005')
 $ErrorActionPreference = 'Stop'
+trap { Write-Host ("Ошибка: {0} (строка {1})" -f $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber) -ForegroundColor Red; break }
+Write-Host ("tablet-keyboard.ps1: PowerShell {0}, режим: {1}" -f $PSVersionTable.PSVersion, $(if ($Report) { 'отчёт' } elseif ($Watch) { 'наблюдение' } elseif ($Disable) { 'отключение' } elseif ($Restore) { 'возврат' } else { 'список' }))
 $dataDir = Join-Path $env:LOCALAPPDATA 'MiniBook'
 if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir | Out-Null }
 $stateFile = Join-Path $dataDir 'minibook-tablet.json'
@@ -436,8 +438,15 @@ if ($Report -or $Watch) {
 if (-not $Disable) {
     Write-Host 'Устройства, связанные с акселерометрами и планшетным режимом (ничего не меняется):'
     $found = @(Find-Devices 'MDA6655|MXC|INT33D3|PNP0C60|accelerom|angle|hinge|slate|tablet')
-    if ($found.Count -eq 0) { Write-Host 'Ничего не найдено. Запустите с -Report и пришлите папку отчёта.' }
-    $found | Format-List -Property Status, Class, Name, InstanceId, HardwareIds
+    if ($found.Count -eq 0) {
+        Write-Host 'По шаблону ничего не найдено. Ниже все датчики и устройства ACPI с похожими именами; пришлите этот вывод или папку отчёта (-Report).'
+        $sens = @(Get-PnpDevice -Class Sensor -ErrorAction SilentlyContinue)
+        Write-Host ("Класс Sensor: {0} устройств" -f $sens.Count)
+        foreach ($s in $sens) { Write-Host ("  {0} | {1} | {2}" -f $s.Status, $s.FriendlyName, $s.InstanceId) }
+        $acpi = @(Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.InstanceId -match '^ACPI\\(MDA|MXC|INT33|PNP0C)' })
+        Write-Host ("ACPI с похожими именами: {0} устройств" -f $acpi.Count)
+        foreach ($s in $acpi) { Write-Host ("  {0} | {1} | {2}" -f $s.Status, $s.FriendlyName, $s.InstanceId) }
+    } else { $found | Format-List -Property Status, Class, Name, InstanceId, HardwareIds | Out-String -Stream | ForEach-Object { Write-Host $_ } }
     Write-Host 'Полный сбор сведений: tablet-keyboard.ps1 -Report [-AcpiTables]; наблюдение при складывании: -Watch.'
     Write-Host 'Отключить акселерометры: -Disable (вернуть: -Restore).'
     return
