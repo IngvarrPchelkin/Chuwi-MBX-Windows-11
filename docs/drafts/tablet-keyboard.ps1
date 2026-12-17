@@ -438,7 +438,10 @@ function Invoke-Watch {
     try {
         Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $startTime } -ErrorAction Stop |
             Where-Object { $_.ProviderName -match 'Kernel-PnP|Kernel-Power|HID|Sensor|ACPI|Tablet' -or $_.Message -match 'MDA6655|MXC|INT33D3|slate|tablet|планшет' } |
-            ForEach-Object { Out-Rep ("  {0} id {1} {2}: {3}" -f $_.TimeCreated.ToString('s'), $_.Id, $_.ProviderName, (($_.Message -split "`r?`n")[0])) $log }
+            ForEach-Object {
+                $pr = (($_.Properties | Select-Object -First 8 | ForEach-Object { "$($_.Value)" }) -join ';')
+                Out-Rep ("  {0} id {1} {2}: {3} [{4}]" -f $_.TimeCreated.ToString('s'), $_.Id, $_.ProviderName, (($_.Message -split "`r?`n")[0]), $pr) $log
+            }
     } catch { Out-Rep "  событий нет или журнал недоступен: $($_.Exception.Message)" $log }
     Write-Host "Запись: $(Join-Path $script:outDir $log)"
 }
