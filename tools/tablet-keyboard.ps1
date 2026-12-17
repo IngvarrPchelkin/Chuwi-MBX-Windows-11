@@ -41,6 +41,7 @@ public static class MbTabletNative {
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool EnumDisplaySettingsW(string dev, int mode, byte[] dm);
     [DllImport("kernel32.dll")] public static extern uint EnumSystemFirmwareTables(uint sig, byte[] buf, uint size);
     [DllImport("kernel32.dll")] public static extern uint GetSystemFirmwareTable(uint sig, uint id, byte[] buf, uint size);
 }
@@ -126,8 +127,51 @@ function Get-SlateState {
     $r
 }
 
+function Get-DisplayState {
+    # DEVMODEW: dmSize по смещению 68, dmDisplayOrientation 84, dmPelsWidth 172, dmPelsHeight 176, dmDisplayFrequency 184
+    $dm = New-Object byte[] 220
+    [BitConverter]::GetBytes([uint16]220).CopyTo($dm, 68)
+    if (-not [MbTabletNative]::EnumDisplaySettingsW($null, -1, $dm)) { return 'нет данных' }
+    $ori = [BitConverter]::ToUInt32($dm, 84)
+    '{0}x{1}, {2} Гц, поворот {3} град' -f [BitConverter]::ToUInt32($dm, 172), [BitConverter]::ToUInt32($dm, 176), [BitConverter]::ToUInt32($dm, 184), ($ori * 90)
+}
+
+function Get-AccelSet {
+    # все акселерометры, которые видит Windows (по Linux-проектам их два: крышка MDA6655 и основание mxc4005 по адресу 0x15)
+    $list = @()
+    try {
+        [void][Windows.Devices.Enumeration.DeviceInformation,Windows.Devices.Enumeration,ContentType=WindowsRuntime]
+        [void][Windows.Devices.Enumeration.DeviceInformationCollection,Windows.Devices.Enumeration,ContentType=WindowsRuntime]
+        [void][Windows.Devices.Sensors.Accelerometer,Windows.Devices.Sensors,ContentType=WindowsRuntime]
+        $sel = [Windows.Devices.Sensors.Accelerometer]::GetDeviceSelector([Windows.Devices.Sensors.AccelerometerReadingType]::Standard)
+        $col = Wait-Async ([Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($sel)) ([Windows.Devices.Enumeration.DeviceInformationCollection])
+        foreach ($di in $col) {
+            $s = Wait-Async ([Windows.Devices.Sensors.Accelerometer]::FromIdAsync($di.Id)) ([Windows.Devices.Sensors.Accelerometer])
+            $list += [pscustomobject]@{ Name = $di.Name; Id = $di.Id; Sensor = $s }
+        }
+    } catch { $script:accelErr = $_.Exception.Message }
+    $list
+}
+
+function Get-VecAngle($a, $b) {
+    $dot = $a[0] * $b[0] + $a[1] * $b[1] + $a[2] * $b[2]
+    $na = [math]::Sqrt($a[0] * $a[0] + $a[1] * $a[1] + $a[2] * $a[2])
+    $nb = [math]::Sqrt($b[0] * $b[0] + $b[1] * $b[1] + $b[2] * $b[2])
+    if ($na -eq 0 -or $nb -eq 0) { return $null }
+    [math]::Acos([math]::Max(-1.0, [math]::Min(1.0, $dot / ($na * $nb)))) * 180 / [math]::PI
+}
+
+function Get-Dominant($v) {
+    $ax = 'X', 'Y', 'Z'
+    $i = 0
+    for ($k = 1; $k -lt 3; $k++) { if ([math]::Abs($v[$k]) -gt [math]::Abs($v[$i])) { $i = $k } }
+    '{0}{1}' -f $(if ($v[$i] -ge 0) { '+' } else { '-' }), $ax[$i]
+}
+
 function Get-SensorHandles {
     $h = @{}
+    $h.Set = @(Get-AccelSet)
+    try { [void][Windows.Devices.Sensors.Accelerometer,Windows.Devices.Sensors,ContentType=WindowsRuntime]; $h.Grav = [Windows.Devices.Sensors.Accelerometer]::GetDefault([Windows.Devices.Sensors.AccelerometerReadingType]::Gravity) } catch { }
     try { [void][Windows.Devices.Sensors.Accelerometer,Windows.Devices.Sensors,ContentType=WindowsRuntime]; $h.Acc = [Windows.Devices.Sensors.Accelerometer]::GetDefault() } catch { $h.AccErr = $_.Exception.Message }
     try { [void][Windows.Devices.Sensors.Inclinometer,Windows.Devices.Sensors,ContentType=WindowsRuntime]; $h.Inc = [Windows.Devices.Sensors.Inclinometer]::GetDefault() } catch { }
     try { [void][Windows.Devices.Sensors.SimpleOrientationSensor,Windows.Devices.Sensors,ContentType=WindowsRuntime]; $h.Simple = [Windows.Devices.Sensors.SimpleOrientationSensor]::GetDefault() } catch { }
@@ -143,6 +187,27 @@ function Get-SensorHandles {
 function Read-Sensors($h) {
     $o = [ordered]@{}
     try { if ($h.Acc) { $a = $h.Acc.GetCurrentReading(); $o.Accel = ('{0:N3} {1:N3} {2:N3}' -f $a.AccelerationX, $a.AccelerationY, $a.AccelerationZ) } } catch { $o.Accel = 'ошибка' }
+    try {
+        $vecs = @()
+        $n = 0
+        foreach ($e in $h.Set) {
+            $n++
+            if ($e.Sensor) {
+                $a = $e.Sensor.GetCurrentReading()
+                $v = @([double]$a.AccelerationX, [double]$a.AccelerationY, [double]$a.AccelerationZ)
+                $vecs += , $v
+                $o["Acc$n"] = ('{0:N2} {1:N2} {2:N2} ({3})' -f $v[0], $v[1], $v[2], (Get-Dominant $v))
+            }
+        }
+        if ($vecs.Count -ge 2) {
+            $ang = Get-VecAngle $vecs[0] $vecs[1]
+            if ($null -ne $ang) {
+                $o.AngleBetweenG = ('{0:N0}' -f $ang)
+                $o.Formula = $(if ($ang -lt 45) { 'планшет' } elseif ($ang -gt 65) { 'ноутбук' } else { 'между' })
+            }
+        }
+        if ($h.Grav) { $g = $h.Grav.GetCurrentReading(); $o.Gravity = ('{0:N2} {1:N2} {2:N2}' -f $g.AccelerationX, $g.AccelerationY, $g.AccelerationZ) }
+    } catch { $o.AccSet = 'ошибка' }
     try { if ($h.Inc) { $i = $h.Inc.GetCurrentReading(); $o.Incl = ('pitch {0:N0} roll {1:N0} yaw {2:N0}' -f $i.PitchDegrees, $i.RollDegrees, $i.YawDegrees) } } catch { $o.Incl = 'ошибка' }
     try { if ($h.Simple) { $o.Orient = "$($h.Simple.GetCurrentOrientation())" } } catch { $o.Orient = 'ошибка' }
     try {
@@ -233,6 +298,14 @@ function Invoke-Report {
 
     Sec '7. Датчики через API Windows (WinRT), текущие показания'
     $h = Get-SensorHandles
+    Out-Rep ("  Акселерометров найдено через API Windows: {0}" -f @($h.Set).Count)
+    $nn = 0
+    foreach ($e in $h.Set) { $nn++; Out-Rep ("    Acc{0}: {1} | {2}" -f $nn, $e.Name, $e.Id) }
+    if ($script:accelErr) { Out-Rep ("  Ошибка перечисления: {0}" -f $script:accelErr) }
+    Out-Rep ("  Дисплей сейчас: {0}" -f (Get-DisplayState))
+    Out-Rep '  Справка из Linux-проектов: два датчика, крышка MDA6655 (mxc6655) и основание mxc4005 по адресу 0x15 на шине 0000:00:15.0;'
+    Out-Rep '  матрица установки N150 тождественная, N100 0,-1,0;1,0,0;0,0,1; планшет, если угол между векторами силы тяжести меньше 45 град, ноутбук после 65 град (Formula ниже: та же формула, гипотеза).'
+    Out-Rep '  Панель физически портретная 1200x1920: в Linux альбомный вид = transform 3 (270 град), loader: panel_orientation=right_side_up.'
     Out-Rep ("  Accelerometer по умолчанию: {0}" -f $(if ($h.Acc) { 'есть' } else { 'нет ' + $h.AccErr }))
     Out-Rep ("  Inclinometer: {0}" -f $(if ($h.Inc) { 'есть' } else { 'нет' }))
     Out-Rep ("  SimpleOrientationSensor: {0}" -f $(if ($h.Simple) { 'есть' } else { 'нет' }))
@@ -326,16 +399,17 @@ function Invoke-Watch {
         }
         $slate = Get-SlateState
         $sens = Read-Sensors $h
+        $disp = Get-DisplayState
         $stat = @()
         foreach ($w in $watched) {
             try { $cur = Get-PnpDevice -InstanceId $w.InstanceId -ErrorAction Stop; $stat += ('{0}:{1}/{2}' -f $w.InstanceId.Split('\')[-1], $cur.Status, $cur.Problem) } catch { $stat += ($w.InstanceId + ':нет') }
         }
-        $key = ('{0}|{1}|{2}|{3}' -f ($slate.Values -join ','), $sens.Orient, ($stat -join ';'), $sens.Hinge)
+        $key = ('{0}|{1}|{2}|{3}|{4}|{5}' -f ($slate.Values -join ','), $sens.Orient, ($stat -join ';'), $sens.Hinge, $sens.Formula, $disp)
         $active = ($keys + $btn + $moved) -gt 0
         $beat = ((Get-Date) - $lastBeat).TotalSeconds -ge 10
         if ($key -ne $prevKey -or $active -or $beat) {
             $mark = if ($key -ne $prevKey -and $prevKey -ne '') { 'ИЗМЕНЕНИЕ' } else { '         ' }
-            $line = '{0} {1} slate={2} reg={3} {4} | клавиш {5}, кнопок {6}, движений {7} | {8}' -f (Get-Date).ToString('HH:mm:ss'), $mark, $slate['SM_CONVERTIBLESLATEMODE'], $slate['PriorityControl.ConvertibleSlateMode'], (($sens.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join '; '), $keys, $btn, $moved, ($stat -join ' ')
+            $line = '{0} {1} slate={2} reg={3} {4} | дисплей {9} | клавиш {5}, кнопок {6}, движений {7} | {8}' -f (Get-Date).ToString('HH:mm:ss'), $mark, $slate['SM_CONVERTIBLESLATEMODE'], $slate['PriorityControl.ConvertibleSlateMode'], (($sens.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join '; '), $keys, $btn, $moved, ($stat -join ' '), $disp
             Out-Rep $line $log
             Write-Host (Mask $line)
             if ($key -ne $prevKey) { $full = ($slate.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join '; '; Out-Rep ('   полное состояние: ' + $full) $log }
