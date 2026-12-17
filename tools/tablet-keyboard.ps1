@@ -1,29 +1,50 @@
 ﻿<#
 .SYNOPSIS
-  Складывание ноутбука без отключения клавиатуры и тачпада (Windows). НЕ ПРОВЕРЕНО на ноутбуке.
+  Планшетный режим и клавиатура: сбор сведений и (по желанию) отключение акселерометров. Часть функций НЕ ПРОВЕРЕНА на ноутбуке.
 
 .DESCRIPTION
-  По описаниям других проектов (bazmonk/minibook-dual-accelerometer) в Windows угол раскрытия считает
-  драйвер двух акселерометров (mxc6655angle.dll), а при «планшетном» угле прошивка сама отключает
-  клавиатуру и тачпад. Если драйвер не работает, прошивка не получает сигнала и клавиатура остаётся.
-  Цена: пропадает автоповорот экрана и планшетный режим Windows.
+  Windows на этом ноутбуке сама определяет, что он сложен в планшет, включает планшетный режим и отключает
+  клавиатуру и тачпад. Нужно выяснить, как именно: какие датчики и драйверы определяют положение крышки,
+  и что именно отключает ввод (драйвер, служба Windows или прошивка). Эти сведения нужны и для Linux.
 
-  Без параметров: только список подходящих устройств, ничего не меняет. Пришлите вывод, если имена
-  не совпали с ожидаемыми.
-    -Disable   отключить найденные акселерометры (список показывается, нужно подтверждение)
-    -Restore   включить обратно то, что отключил этот скрипт
-    -Pattern   регулярное выражение для поиска цели при -Disable (по умолчанию MDA6655|MXC6655|MXC4005)
+  Без параметров: список подходящих устройств, ничего не меняет.
+    -Report         собрать полный отчёт в папку %LOCALAPPDATA%\MiniBook\tablet-report-ДАТА (только чтение):
+                    система и тип корпуса, состояние планшетного режима, все связанные устройства со всеми
+                    свойствами и драйверами, пакеты драйверов, службы, данные датчиков Windows, журнал событий,
+                    поиск имён датчиков в таблицах ACPI.
+    -AcpiTables     вместе с -Report сохранить таблицы ACPI (.aml) в папку отчёта. Это сведения о прошивке, не личные данные.
+    -Watch          наблюдение в реальном времени: сложите и раскройте ноутбук, пока идёт запись. Фиксируются
+                    состояние планшетного режима, показания датчиков, состояние клавиатуры и тачпада
+                    в диспетчере устройств, число нажатий клавиш и движений указателя (сами клавиши не записываются).
+    -Minutes        длительность наблюдения (по умолчанию 3)
+    -Disable        отключить найденные акселерометры (нужно подтверждение)
+    -Restore        включить обратно то, что отключил этот скрипт
+    -Pattern        регулярное выражение цели для -Disable (по умолчанию MDA6655|MXC6655|MXC4005)
 
-  Если после -Disable клавиатура всё равно отключается, верните всё через -Restore: значит, отключает
-  не драйвер угла.
+  Перед отправкой отчёта просмотрите файлы: имя пользователя и имя компьютера в тексте заменяются, но проверьте сами.
 #>
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([switch]$Disable, [switch]$Restore, [string]$Pattern = 'MDA6655|MXC6655|MXC4005')
+param([switch]$Disable, [switch]$Restore, [switch]$Report, [switch]$AcpiTables, [switch]$Watch,
+      [int]$Minutes = 3, [string]$Pattern = 'MDA6655|MXC6655|MXC4005')
 $ErrorActionPreference = 'Stop'
 $dataDir = Join-Path $env:LOCALAPPDATA 'MiniBook'
 if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir | Out-Null }
 $stateFile = Join-Path $dataDir 'minibook-tablet.json'
+$broad = 'MDA6655|MXC|INT33D3|PNP0C60|INT33D5|accelerom|angle|hinge|slate|tablet|orientation|ELAN|I2C HID|keyboard|клавиатур|touchpad|сенсор|датчик|Intel.*(HID|GPIO|Serial IO|Sensor)|HID-compliant (touch|mouse|consumer)'
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class MbTabletNative {
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int n);
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    [DllImport("kernel32.dll")] public static extern uint EnumSystemFirmwareTables(uint sig, byte[] buf, uint size);
+    [DllImport("kernel32.dll")] public static extern uint GetSystemFirmwareTable(uint sig, uint id, byte[] buf, uint size);
+}
+'@
 
 function Get-Hw($dev) {
     try { (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_HardwareIds' -ErrorAction Stop).Data -join ' ' } catch { '' }
@@ -37,6 +58,7 @@ function Find-Devices($rx) {
     }
 }
 
+# ---------------------------------------------------------------- Restore
 if ($Restore) {
     if (-not (Test-Path $stateFile)) { Write-Host 'Нечего возвращать: скрипт ничего не отключал.'; return }
     $ids = @(Get-Content $stateFile -Raw | ConvertFrom-Json)
@@ -49,12 +71,301 @@ if ($Restore) {
     return
 }
 
+# ---------------------------------------------------------------- Report / Watch helpers
+$script:outDir = $null
+$script:repFile = $null
+function Start-Output {
+    if ($script:outDir) { return }
+    $script:outDir = Join-Path $dataDir ('tablet-report-' + (Get-Date).ToString('yyyyMMdd-HHmmss'))
+    New-Item -ItemType Directory -Path $script:outDir | Out-Null
+    $script:repFile = Join-Path $script:outDir 'report.txt'
+    Write-Host "Папка отчёта: $($script:outDir)"
+}
+function Mask([string]$s) {
+    if ($env:USERNAME) { $s = $s -replace [regex]::Escape($env:USERNAME), '<user>' }
+    if ($env:COMPUTERNAME) { $s = $s -replace [regex]::Escape($env:COMPUTERNAME), '<pc>' }
+    $s
+}
+function Out-Rep([string]$text, [string]$file = 'report.txt') {
+    $text = Mask $text
+    Add-Content -Path (Join-Path $script:outDir $file) -Value $text -Encoding UTF8
+    if ($file -eq 'report.txt') { Write-Host $text }
+}
+function Sec([string]$title) { Out-Rep ''; Out-Rep ('=' * 70); Out-Rep $title; Out-Rep ('=' * 70) }
+
+function Get-PropLines($id) {
+    foreach ($p in Get-PnpDeviceProperty -InstanceId $id -ErrorAction SilentlyContinue) {
+        $v = $p.Data
+        if ($v -is [byte[]]) { $v = (($v | Select-Object -First 64 | ForEach-Object { $_.ToString('X2') }) -join '') }
+        elseif ($v -is [array]) { $v = ($v -join '; ') }
+        '  {0} = {1}' -f $p.KeyName, $v
+    }
+}
+
+function Wait-Async($op, [Type]$resultType) {
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime
+    $m = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+    $tk = $m.MakeGenericMethod($resultType).Invoke($null, @($op))
+    [void]$tk.Wait(5000)
+    $tk.Result
+}
+
+function Get-SlateState {
+    # SM_CONVERTIBLESLATEMODE = 0x2003: 0 = планшет (slate), не 0 = ноутбук. SM_SYSTEMDOCKED = 0x2004.
+    $r = [ordered]@{
+        SM_CONVERTIBLESLATEMODE = [MbTabletNative]::GetSystemMetrics(0x2003)
+        SM_SYSTEMDOCKED         = [MbTabletNative]::GetSystemMetrics(0x2004)
+    }
+    try { $r['PriorityControl.ConvertibleSlateMode'] = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' -ErrorAction Stop).ConvertibleSlateMode } catch { $r['PriorityControl.ConvertibleSlateMode'] = 'нет' }
+    foreach ($k in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\ImmersiveShell', 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\ImmersiveShell')) {
+        foreach ($n in 'TabletMode', 'ConvertibleSlateMode', 'SignInMode', 'TabletPostureTaskbar') {
+            try { $v = (Get-ItemProperty $k -Name $n -ErrorAction Stop).$n; $r["$($k.Substring(0,4)).ImmersiveShell.$n"] = $v } catch { }
+        }
+    }
+    $r
+}
+
+function Get-SensorHandles {
+    $h = @{}
+    try { [void][Windows.Devices.Sensors.Accelerometer,Windows.Devices.Sensors,ContentType=WindowsRuntime]; $h.Acc = [Windows.Devices.Sensors.Accelerometer]::GetDefault() } catch { $h.AccErr = $_.Exception.Message }
+    try { [void][Windows.Devices.Sensors.Inclinometer,Windows.Devices.Sensors,ContentType=WindowsRuntime]; $h.Inc = [Windows.Devices.Sensors.Inclinometer]::GetDefault() } catch { }
+    try { [void][Windows.Devices.Sensors.SimpleOrientationSensor,Windows.Devices.Sensors,ContentType=WindowsRuntime]; $h.Simple = [Windows.Devices.Sensors.SimpleOrientationSensor]::GetDefault() } catch { }
+    try { [void][Windows.Devices.Sensors.Gyrometer,Windows.Devices.Sensors,ContentType=WindowsRuntime]; $h.Gyro = [Windows.Devices.Sensors.Gyrometer]::GetDefault() } catch { }
+    try {
+        [void][Windows.Devices.Sensors.HingeAngleSensor,Windows.Devices.Sensors,ContentType=WindowsRuntime]
+        $op = [Windows.Devices.Sensors.HingeAngleSensor]::GetDefaultAsync()
+        $h.Hinge = Wait-Async $op ([Windows.Devices.Sensors.HingeAngleSensor])
+    } catch { $h.HingeErr = $_.Exception.Message }
+    $h
+}
+
+function Read-Sensors($h) {
+    $o = [ordered]@{}
+    try { if ($h.Acc) { $a = $h.Acc.GetCurrentReading(); $o.Accel = ('{0:N3} {1:N3} {2:N3}' -f $a.AccelerationX, $a.AccelerationY, $a.AccelerationZ) } } catch { $o.Accel = 'ошибка' }
+    try { if ($h.Inc) { $i = $h.Inc.GetCurrentReading(); $o.Incl = ('pitch {0:N0} roll {1:N0} yaw {2:N0}' -f $i.PitchDegrees, $i.RollDegrees, $i.YawDegrees) } } catch { $o.Incl = 'ошибка' }
+    try { if ($h.Simple) { $o.Orient = "$($h.Simple.GetCurrentOrientation())" } } catch { $o.Orient = 'ошибка' }
+    try {
+        if ($h.Hinge) {
+            $op = $h.Hinge.GetCurrentReadingAsync()
+            $rd = Wait-Async $op ([Windows.Devices.Sensors.HingeAngleReading])
+            if ($rd) { $o.Hinge = ('{0:N1}' -f $rd.AngleInDegrees) }
+        }
+    } catch { $o.Hinge = 'ошибка' }
+    $o
+}
+
+# ---------------------------------------------------------------- Report
+function Invoke-Report {
+    Start-Output
+    Out-Rep "Отчёт tablet-keyboard.ps1 от $((Get-Date).ToString('s'))"
+    Out-Rep 'Только чтение: ничего в системе не менялось.'
+
+    Sec '1. Система'
+    $os = Get-CimInstance Win32_OperatingSystem
+    $cs = Get-CimInstance Win32_ComputerSystem
+    $bios = Get-CimInstance Win32_BIOS
+    $enc = Get-CimInstance Win32_SystemEnclosure
+    Out-Rep ("Windows: {0}, сборка {1}" -f $os.Caption, $os.BuildNumber)
+    Out-Rep ("Модель: {0} {1}" -f $cs.Manufacturer, $cs.Model)
+    Out-Rep ("BIOS: {0} ({1})" -f $bios.SMBIOSBIOSVersion, $bios.ReleaseDate)
+    Out-Rep ("Тип корпуса (SMBIOS ChassisTypes): {0}  (31 = convertible, 32 = detachable, 10 = notebook)" -f ($enc.ChassisTypes -join ', '))
+    Out-Rep ("PCSystemType: {0}, PCSystemTypeEx: {1}  (2 = мобильный; 8 = слейт, 9 = трансформер)" -f $cs.PCSystemType, $cs.PCSystemTypeEx)
+
+    Sec '2. Состояние планшетного режима сейчас'
+    (Get-SlateState).GetEnumerator() | ForEach-Object { Out-Rep ('  {0} = {1}' -f $_.Key, $_.Value) }
+    Out-Rep '  (SM_CONVERTIBLESLATEMODE: 0 = планшет, не 0 = ноутбук)'
+
+    Sec '3. Устройства, связанные с датчиками, планшетным режимом, клавиатурой и тачпадом'
+    $all = @(Find-Devices $broad)
+    $sensors = @(Get-PnpDevice -Class Sensor -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Status = $_.Status; Class = $_.Class; Name = $_.FriendlyName; InstanceId = $_.InstanceId; HardwareIds = (Get-Hw $_) } })
+    $hid = @(Get-PnpDevice -Class HIDClass -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Status = $_.Status; Class = $_.Class; Name = $_.FriendlyName; InstanceId = $_.InstanceId; HardwareIds = (Get-Hw $_) } })
+    $devs = @($all + $sensors + $hid | Group-Object InstanceId | ForEach-Object { $_.Group[0] })
+    $drivers = @{}
+    foreach ($dr in Get-CimInstance Win32_PnPSignedDriver) { if ($dr.DeviceID) { $drivers[$dr.DeviceID] = $dr } }
+    $json = @()
+    foreach ($d in $devs) {
+        Out-Rep ''
+        Out-Rep ("[{0}] {1}" -f $d.Class, $d.Name)
+        Out-Rep ("  Состояние: {0}" -f $d.Status)
+        Out-Rep ("  InstanceId: {0}" -f $d.InstanceId)
+        Out-Rep ("  HardwareIds: {0}" -f $d.HardwareIds)
+        $dr = $drivers[$d.InstanceId]
+        if ($dr) { Out-Rep ("  Драйвер: {0}, inf {1}, версия {2}, дата {3}, поставщик {4}" -f $dr.DriverName, $dr.InfName, $dr.DriverVersion, $dr.DriverDate, $dr.DriverProviderName) }
+        else { Out-Rep '  Драйвер: сведений нет' }
+        Out-Rep '  Все свойства:'
+        foreach ($l in Get-PropLines $d.InstanceId) { Out-Rep $l 'device-properties.txt' }
+        Out-Rep ('--- ' + $d.InstanceId) 'device-properties.txt'
+        $json += $d
+    }
+    Out-Rep ''
+    Out-Rep 'Полные списки свойств каждого устройства: device-properties.txt'
+    $json | ConvertTo-Json -Depth 3 | ForEach-Object { Mask $_ } | Set-Content (Join-Path $script:outDir 'devices.json') -Encoding UTF8
+
+    Sec '4. Клавиатуры и указывающие устройства (как видит Windows)'
+    foreach ($k in Get-CimInstance Win32_Keyboard) { Out-Rep ("Клавиатура: {0} | {1} | {2}" -f $k.Name, $k.Status, $k.PNPDeviceID) }
+    foreach ($m in Get-CimInstance Win32_PointingDevice) { Out-Rep ("Указатель: {0} | {1} | {2}" -f $m.Name, $m.Status, $m.PNPDeviceID) }
+
+    Sec '5. Пакеты драйверов в хранилище (pnputil), подходящие по имени'
+    try {
+        $txt = (& pnputil.exe /enum-drivers) -join "`n"
+        $blocks = $txt -split "(?:\r?\n){2,}" | Where-Object { $_ -match 'mxc|mda|accel|sensor|angle|hinge|tablet|slate|chuwi|serialio|gpio|ishtp|hid' }
+        foreach ($b in $blocks) { Out-Rep $b.Trim(); Out-Rep '' }
+    } catch { Out-Rep "pnputil: $($_.Exception.Message)" }
+    Out-Rep 'Файлы драйверов (только имена и версии, не копируются):'
+    $store = Join-Path $env:windir 'System32\DriverStore\FileRepository'
+    foreach ($dir in Get-ChildItem $store -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'mxc|mda|accel|angle|hinge|tablet|slate|sensor' }) {
+        Out-Rep ("  {0}" -f $dir.Name)
+        foreach ($f in Get-ChildItem $dir.FullName -File -ErrorAction SilentlyContinue) {
+            $ver = ''
+            try { $ver = $f.VersionInfo.FileVersion } catch { }
+            Out-Rep ("    {0}  {1} байт  версия {2}" -f $f.Name, $f.Length, $ver)
+        }
+    }
+    foreach ($f in Get-ChildItem (Join-Path $env:windir 'System32\drivers'), (Join-Path $env:windir 'System32') -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(mxc|mda|.*angle|.*hinge|.*slate)' }) {
+        Out-Rep ("  {0}  {1} байт" -f $f.FullName, $f.Length)
+    }
+
+    Sec '6. Службы Windows, связанные с датчиками и планшетным режимом'
+    foreach ($s in Get-CimInstance Win32_Service | Where-Object { $_.Name -match 'Sens|Sensor|Tablet|HID|Motion|Angle|Intel|Chuwi|GPIO' -or $_.DisplayName -match 'сенсор|датчик|sensor|tablet|планшет' }) {
+        Out-Rep ("  {0} | {1} | {2} | запуск {3} | {4}" -f $s.Name, $s.DisplayName, $s.State, $s.StartMode, $s.PathName)
+    }
+
+    Sec '7. Датчики через API Windows (WinRT), текущие показания'
+    $h = Get-SensorHandles
+    Out-Rep ("  Accelerometer по умолчанию: {0}" -f $(if ($h.Acc) { 'есть' } else { 'нет ' + $h.AccErr }))
+    Out-Rep ("  Inclinometer: {0}" -f $(if ($h.Inc) { 'есть' } else { 'нет' }))
+    Out-Rep ("  SimpleOrientationSensor: {0}" -f $(if ($h.Simple) { 'есть' } else { 'нет' }))
+    Out-Rep ("  Gyrometer: {0}" -f $(if ($h.Gyro) { 'есть' } else { 'нет' }))
+    Out-Rep ("  HingeAngleSensor (угол шарнира): {0}" -f $(if ($h.Hinge) { 'есть' } else { 'нет ' + $h.HingeErr }))
+    (Read-Sensors $h).GetEnumerator() | ForEach-Object { Out-Rep ('  {0}: {1}' -f $_.Key, $_.Value) }
+    if ($h.Acc) { Out-Rep ("  Accelerometer.MinimumReportInterval = {0} мс" -f $h.Acc.MinimumReportInterval) }
+
+    Sec '8. Журнал событий за двое суток, строки про датчики и планшетный режим'
+    foreach ($log in 'System', 'Microsoft-Windows-Kernel-PnP/Configuration') {
+        try {
+            $ev = Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = (Get-Date).AddDays(-2) } -MaxEvents 5000 -ErrorAction Stop |
+                Where-Object { $_.Message -match 'MDA6655|MXC|INT33D3|PNP0C60|slate|tablet|convertible|планшет|ELAN|I2C HID' } | Select-Object -First 60
+            Out-Rep ("Журнал {0}: найдено {1}" -f $log, @($ev).Count)
+            foreach ($e in $ev) { Out-Rep ("  {0} id {1} {2}: {3}" -f $e.TimeCreated.ToString('s'), $e.Id, $e.ProviderName, (($e.Message -split "`r?`n")[0])) }
+        } catch { Out-Rep ("Журнал {0}: {1}" -f $log, $_.Exception.Message) }
+    }
+
+    Sec '9. Таблицы ACPI: где встречаются имена датчиков и переключателя'
+    try {
+        $sig = [uint32]0x41435049
+        $n = [MbTabletNative]::EnumSystemFirmwareTables($sig, $null, 0)
+        $buf = New-Object byte[] $n
+        [void][MbTabletNative]::EnumSystemFirmwareTables($sig, $buf, $n)
+        $tokens = 'MDA6655', 'MXC6655', 'MXC4005', 'INT33D3', 'PNP0C60', 'INT33D5', 'ELAN', 'GPIO', 'TBLT', 'SLAT'
+        $lat = [Text.Encoding]::GetEncoding(28591)
+        $idx = 0
+        Out-Rep 'Windows может отдавать не все таблицы SSDT (по одной каждого типа); для полного разбора на Linux используйте acpidump.'
+        for ($i = 0; $i + 4 -le $n; $i += 4) {
+            $idv = [BitConverter]::ToUInt32($buf, $i)
+            $name = [Text.Encoding]::ASCII.GetString($buf, $i, 4)
+            $len = [MbTabletNative]::GetSystemFirmwareTable($sig, $idv, $null, 0)
+            if ($len -eq 0) { continue }
+            $data = New-Object byte[] $len
+            [void][MbTabletNative]::GetSystemFirmwareTable($sig, $idv, $data, $len)
+            $s = $lat.GetString($data)
+            $hit = @($tokens | Where-Object { $s.IndexOf($_) -ge 0 })
+            Out-Rep ("  {0}  {1} байт  {2}" -f $name, $len, $(if ($hit.Count) { 'найдено: ' + ($hit -join ', ') } else { '-' }))
+            if ($AcpiTables) {
+                $idx++
+                $acpiDir = Join-Path $script:outDir 'acpi'
+                if (-not (Test-Path $acpiDir)) { New-Item -ItemType Directory -Path $acpiDir | Out-Null }
+                [IO.File]::WriteAllBytes((Join-Path $acpiDir ('{0:D2}-{1}.aml' -f $idx, $name.Trim([char]0, ' '))), $data)
+            }
+        }
+        if ($AcpiTables) { Out-Rep 'Таблицы сохранены в папку acpi (для разбора на Linux: iasl -d).' }
+        else { Out-Rep 'Чтобы сохранить сами таблицы, добавьте -AcpiTables.' }
+    } catch { Out-Rep "ACPI: $($_.Exception.Message)" }
+
+    Out-Rep ''
+    Out-Rep 'Готово. Проверьте файлы в папке отчёта и пришлите папку архивом.'
+}
+
+# ---------------------------------------------------------------- Watch
+function Invoke-Watch {
+    Start-Output
+    $log = 'watch.log'
+    Out-Rep "Наблюдение $Minutes мин. Сложите ноутбук в планшет, потом раскройте. Нажимайте клавиши и водите по тачпаду (клавиши не записываются, считается только число)." $log
+    Write-Host "Наблюдение $Minutes мин. Сложите ноутбук в планшет, потом раскройте. Нажимайте клавиши и водите по тачпаду (клавиши не записываются, только число)."
+    $h = Get-SensorHandles
+    $watched = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object {
+        $_.Class -in 'Keyboard', 'Mouse', 'HIDClass', 'Sensor' -or "$($_.InstanceId) $($_.FriendlyName)" -match 'MDA6655|MXC|INT33D3|PNP0C60' })
+    Out-Rep ("Отслеживаются устройства: {0}" -f $watched.Count) $log
+    foreach ($w in $watched) { Out-Rep ("  {0} | {1}" -f $w.FriendlyName, $w.InstanceId) $log }
+    $prevDown = New-Object bool[] 256
+    $prevPt = New-Object MbTabletNative+POINT
+    [void][MbTabletNative]::GetCursorPos([ref]$prevPt)
+    $prevKey = ''
+    $lastBeat = Get-Date
+    $end = (Get-Date).AddMinutes($Minutes)
+    $startTime = Get-Date
+    while ((Get-Date) -lt $end) {
+        $keys = 0; $btn = 0; $moved = 0
+        for ($t = 0; $t -lt 10; $t++) {
+            for ($vk = 1; $vk -lt 255; $vk++) {
+                if ($vk -in 1, 2, 4, 5, 6) {
+                    $dn = ([MbTabletNative]::GetAsyncKeyState($vk) -band 0x8000) -ne 0
+                    if ($dn -and -not $prevDown[$vk]) { $btn++ }
+                    $prevDown[$vk] = $dn
+                } else {
+                    $dn = ([MbTabletNative]::GetAsyncKeyState($vk) -band 0x8000) -ne 0
+                    if ($dn -and -not $prevDown[$vk]) { $keys++ }
+                    $prevDown[$vk] = $dn
+                }
+            }
+            $pt = New-Object MbTabletNative+POINT
+            [void][MbTabletNative]::GetCursorPos([ref]$pt)
+            if ($pt.X -ne $prevPt.X -or $pt.Y -ne $prevPt.Y) { $moved++ }
+            $prevPt = $pt
+            Start-Sleep -Milliseconds 100
+        }
+        $slate = Get-SlateState
+        $sens = Read-Sensors $h
+        $stat = @()
+        foreach ($w in $watched) {
+            try { $cur = Get-PnpDevice -InstanceId $w.InstanceId -ErrorAction Stop; $stat += ('{0}:{1}/{2}' -f $w.InstanceId.Split('\')[-1], $cur.Status, $cur.Problem) } catch { $stat += ($w.InstanceId + ':нет') }
+        }
+        $key = ('{0}|{1}|{2}|{3}' -f ($slate.Values -join ','), $sens.Orient, ($stat -join ';'), $sens.Hinge)
+        $active = ($keys + $btn + $moved) -gt 0
+        $beat = ((Get-Date) - $lastBeat).TotalSeconds -ge 10
+        if ($key -ne $prevKey -or $active -or $beat) {
+            $mark = if ($key -ne $prevKey -and $prevKey -ne '') { 'ИЗМЕНЕНИЕ' } else { '         ' }
+            $line = '{0} {1} slate={2} reg={3} {4} | клавиш {5}, кнопок {6}, движений {7} | {8}' -f (Get-Date).ToString('HH:mm:ss'), $mark, $slate['SM_CONVERTIBLESLATEMODE'], $slate['PriorityControl.ConvertibleSlateMode'], (($sens.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join '; '), $keys, $btn, $moved, ($stat -join ' ')
+            Out-Rep $line $log
+            Write-Host (Mask $line)
+            if ($key -ne $prevKey) { $full = ($slate.GetEnumerator() | ForEach-Object { '{0}={1}' -f $_.Key, $_.Value }) -join '; '; Out-Rep ('   полное состояние: ' + $full) $log }
+            $prevKey = $key
+            $lastBeat = Get-Date
+        }
+    }
+    Out-Rep '--- События журнала за время наблюдения ---' $log
+    try {
+        Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $startTime } -ErrorAction Stop |
+            Where-Object { $_.ProviderName -match 'Kernel-PnP|Kernel-Power|HID|Sensor|ACPI|Tablet' -or $_.Message -match 'MDA6655|MXC|INT33D3|slate|tablet|планшет' } |
+            ForEach-Object { Out-Rep ("  {0} id {1} {2}: {3}" -f $_.TimeCreated.ToString('s'), $_.Id, $_.ProviderName, (($_.Message -split "`r?`n")[0])) $log }
+    } catch { Out-Rep "  событий нет или журнал недоступен: $($_.Exception.Message)" $log }
+    Write-Host "Запись: $(Join-Path $script:outDir $log)"
+}
+
+# ---------------------------------------------------------------- Main
+if ($Report -or $Watch) {
+    if ($Report) { Invoke-Report }
+    if ($Watch) { Invoke-Watch }
+    return
+}
+
 if (-not $Disable) {
     Write-Host 'Устройства, связанные с акселерометрами и планшетным режимом (ничего не меняется):'
-    $all = @(Find-Devices 'MDA6655|MXC|INT33D3|PNP0C60|accelerom|angle|hinge|slate|tablet')
-    if ($all.Count -eq 0) { Write-Host 'Ничего не найдено. Пришлите вывод Get-PnpDevice | Where-Object Class -eq Sensor.' }
-    $all | Format-List -Property Status, Class, Name, InstanceId, HardwareIds
-    Write-Host 'Чтобы сложить ноутбук без отключения клавиатуры: tablet-keyboard.ps1 -Disable (вернуть: -Restore).'
+    $found = @(Find-Devices 'MDA6655|MXC|INT33D3|PNP0C60|accelerom|angle|hinge|slate|tablet')
+    if ($found.Count -eq 0) { Write-Host 'Ничего не найдено. Запустите с -Report и пришлите папку отчёта.' }
+    $found | Format-List -Property Status, Class, Name, InstanceId, HardwareIds
+    Write-Host 'Полный сбор сведений: tablet-keyboard.ps1 -Report [-AcpiTables]; наблюдение при складывании: -Watch.'
+    Write-Host 'Отключить акселерометры: -Disable (вернуть: -Restore).'
     return
 }
 

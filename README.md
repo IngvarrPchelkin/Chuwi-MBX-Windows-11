@@ -123,7 +123,7 @@ bios/                выгрузка настроек BIOS
 | [`tools/throttlestop-setup.ps1`](tools/throttlestop-setup.ps1) | автозапуск ThrottleStop и проверка, что напряжение применилось |
 | [`tools/learn-test.ps1`](tools/learn-test.ps1) | проба разряда от сети |
 | [`tools/bios-undervolt.ps1`](tools/bios-undervolt.ps1) | настройки андервольта в BIOS (**опасно**) |
-| [`tools/tablet-keyboard.ps1`](tools/tablet-keyboard.ps1) | отключение акселерометров, чтобы клавиатура работала в сложенном виде (не проверено) |
+| [`tools/tablet-keyboard.ps1`](tools/tablet-keyboard.ps1) | сбор сведений о планшетном режиме (`-Report`, `-Watch`) и отключение акселерометров (не проверено) |
 | [`tools/check-status.ps1`](tools/check-status.ps1) | отчёт о состоянии, только чтение |
 | [`tools/nvram_to_csv.py`](tools/nvram_to_csv.py) | выгрузка BIOS в Excel или CSV |
 
