@@ -17,7 +17,7 @@
 
 | Тема | Что приложить |
 |---|---|
-| Заряд, кулер, значок | `%LOCALAPPDATA%\minibook-limit.log`, скриншот меню значка |
+| Заряд, кулер, значок | `%LOCALAPPDATA%\MiniBook\minibook-limit.log`, скриншот меню значка |
 | Разряд от сети | `learn-*.log` |
 | Лимиты мощности, температура | скриншот датчиков HWiNFO, результат Cinebench |
 | Сон | вывод `powercfg /a`, для расхода `powercfg /sleepstudy` |

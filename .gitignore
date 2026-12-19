@@ -5,6 +5,7 @@
 bios-dump*
 # чужие модули и программы
 *.bin
+!config/MBX-*.bin
 *.sys
 *.exe
 # логи и рабочие файлы

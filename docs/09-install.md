@@ -4,7 +4,7 @@
 
 ## Перед установкой
 
-Проверено на CHUWI MiniBook X N150 с BIOS **DNN20A V2.51**. Проверьте своб версию BIOS в PowerShell:
+Проверено на CHUWI MiniBook X N150 с BIOS **DNN20A V2.51**. Проверьте свою версию BIOS в PowerShell:
 
 ```powershell
 (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
@@ -90,3 +90,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\setup.ps1 -Status      # �
 5. Удалите папку. PawnIO удаляется через «Параметры → Приложения», если не нужен другим программам.
 
 Не начинайте с `-Uninstall` при работающем значке: задача будет остановлена принудительно, и значок не успеет вернуть действие крышки. Что именно меняется и как откатить каждый пункт вручную — в [шаге 10](10-how-it-works.md).
+
+Дальше: [10. Как работает каждый скрипт](10-how-it-works.md).

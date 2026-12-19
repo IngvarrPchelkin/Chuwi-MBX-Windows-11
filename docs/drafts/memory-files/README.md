@@ -2,7 +2,7 @@
 
 > **Черновик, не входит в руководство.** Материал отложен и не проверен; в README и других шагах на него нет ссылок.
 
-**Только для CHUWI MiniBook X N150 с BIOS DNN20A V2.51.** Перед использованием прочитайте [docs/07-memory-experiment.md](../memory-experiment.md) целиком.
+**Только для CHUWI MiniBook X N150 с BIOS DNN20A V2.51.** Перед использованием прочитайте [memory-experiment.md](../memory-experiment.md) целиком.
 
 | Файл | Что меняет | SHA-256 |
 |---|---|---|

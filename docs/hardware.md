@@ -85,7 +85,7 @@ BIOS поддерживает S3 (ACPI Sleep State = S3) и Modern Standby (Low 
 
 | Что | Значение |
 |---|---|
-| EC | ITE IT5570E (ID `55 70` по XRAM 0x2000), доступ I2EC через SuperIO 0x4E/0x4F |
+| EC | ITE IT5570E (ID `55 70` по XRAM 0x2000), доступ I2EC через порты SuperIO 0x2E/0x2F |
 | SMBus канал A | ANX7447 (USB-PD), адреса 0x2B (TCPCI) и 0x37 |
 | SMBus канал B | контроллер заряда 0x09, датчик заряда 0x62 (похож на CellWise CW2015) |
 | Контроллер заряда | TI BQ24715 или совместимый (ManufacturerID 0x0040, DeviceID 0x0010) |
