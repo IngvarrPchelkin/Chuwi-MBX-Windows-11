@@ -108,4 +108,6 @@
 которое применяет сам BIOS: `bios-undervolt.ps1 -Offset 30 -Apply` пишет −30 мВ в `Cluster 0 Voltage Offset` и
 `E-core L2 Voltage Offset` (не больше 50 мВ, убрать: `-Offset 0 -Apply`). Проверка: HWiNFO, строки «Смещения напряжения».
 
+Более мягкий путь без смещения — уменьшить AC Loadline: [шаг 12](12-ac-loadline.md) (не проверено).
+
 Дальше: [4. Сон S3 и гибернация](04-sleep-s3.md).

@@ -1,0 +1,14 @@
+// Script File Name : ia_acll_300.txt
+// IA AC Loadline -> 300 (3.00 mOhm)
+// Only for CHUWI MiniBook X N150, BIOS DNN20A V2.51. Import: SCEWIN_64.exe /i /s ia_acll_300.txt
+// AMISCE Utility. Ver 5.05.01.0002
+// Copyright (c) 2021 AMI. All rights reserved.
+HIICrc32= 77BBF3FA
+
+Setup Question	= AC Loadline
+Help String	= AC Loadline defined in 1/100 mOhms. A value of 100 = 1.00 mOhm, and 1255 = 12.55 mOhm. Range is 0-6249 (0-62.49 mOhms). 0 = AUTO/HW default. Uses BIOS mailbox command 0x2.
+Token	=23C	// Do NOT change this line
+Offset	=132
+Width	=02
+BIOS Default	=<0> 
+Value	=<300>

@@ -45,6 +45,7 @@
 
 1. **Только Windows, BIOS не трогаем.** `minibook.ps1 -Check`, затем установка ([шаг 9](docs/09-install.md)): лимит заряда, питание, кулер. Свои частоты экрана: [шаг 11](docs/11-refresh-rate.md).
 2. **Настройки BIOS.** Подготовка и копия настроек ([00](docs/00-preparation.md)), разблокировка ([01](docs/01-bios-unlock.md)), выгрузка ([02](docs/02-bios-export-scewin.md)), настройки ([03](docs/03-bios-settings.md)), сон ([04](docs/04-sleep-s3.md)), лимиты мощности ([05](docs/05-power-limits-throttlestop.md)), проверка ([06](docs/06-verification.md)). Откат: [07](docs/07-rollback.md).
+3. **Эксперименты (не проверены).** Андервольт через AC Loadline ([12](docs/12-ac-loadline.md)), пауза заряда через флаг EC 0x40 ([13](docs/13-ec-charge-pause.md)). Только после маршрутов 1 и 2.
 
 ## Что даёт это руководство
 
@@ -71,6 +72,8 @@
 | Управление кулером | Работает: проценты. Не проверено: обороты и кривая по температуре | [шаг 8](docs/08-charge-limit.md#кулер) |
 | Переключение частоты экрана (герцовки) | Работает | [шаг 11](docs/11-refresh-rate.md) |
 | Андервольт | Не получилось из Windows; через BIOS не проверено | [шаг 3](docs/03-bios-settings.md#андервольт) |
+| Андервольт через AC Loadline | Не проверено | [шаг 12](docs/12-ac-loadline.md) |
+| Пауза заряда через флаг EC 0x40 | Не проверено | [шаг 13](docs/13-ec-charge-pause.md) |
 | Разблокировка BIOS из Windows | Работает | [шаг 1](docs/01-bios-unlock.md) |
 | Выгрузка настроек через SCEWIN | Работает | [шаг 2](docs/02-bios-export-scewin.md) |
 | CFG Lock, Tcc Offset, Network Stack | Работает | [шаг 3](docs/03-bios-settings.md) |
@@ -114,6 +117,8 @@ docs/drafts/         черновики: отложенные и непрове�
 tools/               скрипты (PowerShell, Python)
 config/              карта регистров EC, шаблон профиля ThrottleStop, готовые профили CRU
 bios/                выгрузка настроек BIOS
+bios/experiments/    файлы для экспериментов: одна настройка на файл
+tools/ec/            разбор прошивки EC (только чтение файла)
 ```
 
 | Скрипт | Что делает |
